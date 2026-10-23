@@ -1630,5 +1630,7 @@ PY_DELAY
 
 done
 
+ollama stop "$MODEL"
+
 echo "-------------------------------------------------------------------------------------------------------" | tee -a "$LOG_FILE"
 echo "Processing complete. See details in $LOG_FILE"
