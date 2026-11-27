@@ -569,7 +569,13 @@ def parse_metadata(data, packet, source_name, images, extension=""):
             if data["title_language"] in ("en", "fr", "es") and base_title(data["title"]) != original:
                 data["title"] = data["original_title"].strip()
         if field == "authors" and not has_visual and any(not name_supported(n, evidence) for n in data[field]):
-            raise ValueError("contributor names are not present in cited text")
+            local_identity = identity_evidence(packet)
+            supported_names = [n for n in data[field] if name_supported(n, evidence) or name_supported(n, local_identity) or any(folded(n) == folded(hint) for hint in fallback["authors"])]
+            if not supported_names:
+                raise ValueError("contributor names are not present in cited or front-matter evidence")
+            if supported_names != data[field]:
+                print("Metadata correction: unsupported additional contributors omitted", file=sys.stderr)
+            data[field] = supported_names
         if field == "year" and present:
             year = data[field]
             preferred = publication_years(identity_evidence(packet), data["edition"])
@@ -589,20 +595,19 @@ def parse_metadata(data, packet, source_name, images, extension=""):
                 refs[field] = []
         if field == "isbn" and present:
             value = isbn_normalize(data[field])
-            if not isbn_valid(value):
-                ranked = isbn_candidates(identity_evidence(packet), extension, data["edition"])
-                best = [v for score, v in ranked if score == ranked[0][0]] if ranked else []
-                if len(best) == 1:
-                    value = best[0]
-                    evidence = packet
-                    print(f"Metadata correction: invalid model ISBN replaced with observed ISBN {value}", file=sys.stderr)
-                else:
-                    print("Metadata correction: invalid model ISBN omitted; no unambiguous valid identifier found", file=sys.stderr)
-                    data[field] = None
-                    refs[field] = []
-                    continue
-            if not has_visual and value not in isbn_normalize(evidence):
-                raise ValueError("ISBN is not present in cited evidence")
+            local_identity = identity_evidence(packet)
+            ranked = isbn_candidates(local_identity, extension, data["edition"])
+            best = [v for score, v in ranked if score == ranked[0][0]] if ranked else []
+            supported = isbn_valid(value) and (value in isbn_normalize(evidence) or value in {v for _, v in ranked} or value == fallback["isbn"] or has_visual)
+            if len(best) == 1 and (not supported or ranked[0][0] >= 50):
+                if value != best[0]:
+                    print(f"Metadata correction: model ISBN replaced with observed ISBN {best[0]}", file=sys.stderr)
+                value = best[0]
+            elif not supported:
+                print("Metadata correction: unsupported model ISBN omitted; no unambiguous document identifier", file=sys.stderr)
+                data[field] = None
+                refs[field] = []
+                continue
             data[field] = value
         if field in ("edition", "volume") and present:
             markers = edition_numbers if field == "edition" else volume_numbers
@@ -615,6 +620,18 @@ def parse_metadata(data, packet, source_name, images, extension=""):
                 data["title"] = pattern.sub("", data["title"]).strip(" ,;-")
                 data[field] = None
                 refs[field] = []
+    # Explicit secondary-contributor credits are not primary authorship.
+    local_identity = identity_evidence(packet)
+    for name in list(data["authors"]):
+        tokens = folded(name)
+        credit = re.findall(r"(?im)\b(?:contributions? by|foreword by|introduction by)\s*[:]?\s*([^\n]+)", local_identity)
+        if any(tokens in folded(c) for c in credit) and len(data["authors"]) > 1:
+            data["authors"].remove(name)
+            print(f"Metadata correction: secondary contributor omitted: {name}", file=sys.stderr)
+    if data["contributor_role"] == "editor" and data["authors"] and fallback["contributor_role"] == "author" and fallback["authors"] and all(any(folded(n) == folded(h) for h in fallback["authors"]) for n in data["authors"]):
+        if not re.search(r"(?i)\bedited by\b|\(editors?\)|\beditor\s*:", local_identity):
+            data["contributor_role"] = "author"
+            print("Metadata correction: unsupported editor role removed", file=sys.stderr)
     title = data["title"].strip()
     for field in ("volume", "edition"):
         markers = edition_numbers if field == "edition" else volume_numbers

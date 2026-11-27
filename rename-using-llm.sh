@@ -52,6 +52,8 @@ METRICS_FILE="$LOG_FILE.metrics.jsonl"
 : "${LLM_REASONING_EFFORT:=}"
 : "${LLM_EXPECTED_CONTEXT_TOKENS:=0}" # Advisory; set actual context at the server
 : "${LOG_MODEL_METADATA:=false}" # Ollama /api/show metadata, never inference
+: "${ENABLE_ONLINE_METADATA:=true}"
+: "${ONLINE_METADATA_TIMEOUT_SECONDS:=8}" # Per-provider HTTP timeout
 ORIGINALS_SUBDIR="Originals" # Directory to store copies of original files
 FAILED_SUBDIR="Failed"       # Directory to store renamed files
 : "${EXTRACT_SENT_TO_LLM_LENGTH:=12000}"
@@ -81,7 +83,7 @@ feature_enabled() {
 }
 
 # Validate settings before any book is moved or any model is called.
-for setting in API_TIMEOUT_SECONDS MAX_INVALID_RESPONSE_RETRIES MAX_API_TRANSPORT_RETRIES MAX_API_ATTEMPTS API_FILE_DEADLINE_SECONDS LLM_MAX_TOKENS LLM_MAX_OUTPUT_TOKENS EXTRACT_SENT_TO_LLM_LENGTH LLM_CONTEXT_CHARS MULTIMODAL_MAX_IMAGES MULTIMODAL_INITIAL_IMAGES MULTIMODAL_SCAN_PAGES MULTIMODAL_IMAGE_DPI; do
+for setting in API_TIMEOUT_SECONDS ONLINE_METADATA_TIMEOUT_SECONDS MAX_INVALID_RESPONSE_RETRIES MAX_API_TRANSPORT_RETRIES MAX_API_ATTEMPTS API_FILE_DEADLINE_SECONDS LLM_MAX_TOKENS LLM_MAX_OUTPUT_TOKENS EXTRACT_SENT_TO_LLM_LENGTH LLM_CONTEXT_CHARS MULTIMODAL_MAX_IMAGES MULTIMODAL_INITIAL_IMAGES MULTIMODAL_SCAN_PAGES MULTIMODAL_IMAGE_DPI; do
     if [[ ! "${!setting}" =~ ^[1-9][0-9]*$ ]]; then
         echo "Error: $setting must be a positive integer." >&2
         exit 1
@@ -1185,26 +1187,63 @@ echo "Testing API connection and response format..." | tee -a "$LOG_FILE"
 test_response_file=$(mktemp)
 test_payload_file=$(mktemp)
 extracted_text=$'[TEXT_P1]\nConnection Check\nJane Smith\nPublished 2024\nISBN: 9780306406157'
+test_system_prompt="Extract factual publication metadata. Return only the requested response."
+test_prompt="Extract metadata from this synthetic publication."
+if [[ "$LLM_RESPONSE_FORMAT" != "text" ]]; then
+    test_prompt+=$'\nAll four known fields must cite TEXT_P1. The expected structure and values for this synthetic check are:\n{"status":"identified","title":"Connection Check","original_title":"Connection Check","title_language":"en","authors":["Jane Smith"],"contributor_role":"author","edition":null,"volume":null,"year":"2024","isbn":"9780306406157","sources":{"title":["TEXT_P1"],"authors":["TEXT_P1"],"edition":[],"volume":[],"year":["TEXT_P1"],"isbn":["TEXT_P1"]}}'
+fi
+test_prompt+=$'\nEvidence:\n'"$extracted_text"
+test_expected='Connection Check - Jane Smith (2024) [9780306406157]'
+test_error_file=$(mktemp)
 request_max_tokens="$LLM_MAX_TOKENS"
-build_extraction_payload "$test_payload_file" \
-    "Extract publication metadata using only supplied evidence. Never invent contributors." \
-    "Identify this publication: title and original_title are Connection Check; title_language=en; author Jane Smith; year 2024; ISBN 9780306406157; contributor_role=author. Cite TEXT_P1 for present fields and leave edition/volume null. $extracted_text" || exit 1
-test_curl_exit=0
-test_http_code=$(curl -sS --max-time "$API_TIMEOUT_SECONDS" -X POST "$API_ENDPOINT" \
-    -H "Content-Type: application/json" -H "Authorization: Bearer $API_KEY" \
-    -d @"$test_payload_file" -o "$test_response_file" -w "%{http_code}" 2>>"$LOG_FILE") || test_curl_exit=$?
-if ((test_curl_exit != 0)) || [[ "$test_http_code" != "200" ]]; then
-    report_api_failure "API response-format check" "$test_http_code" "$test_curl_exit" "$test_response_file"
-    rm -f "$test_response_file" "$test_payload_file"
-    exit 1
-fi
-if ! test_candidate=$(python3 "$METADATA_HELPER" parse "$test_response_file" "$extracted_text" "connection-check.pdf" "$LLM_RESPONSE_FORMAT" pdf 2>>"$LOG_FILE") || ! strict_response_format "$test_candidate"; then
+test_attempt=1
+test_invalid_attempts=0
+while true; do
+    if ! build_extraction_payload "$test_payload_file" \
+        "$test_system_prompt" "$test_prompt"; then
+        rm -f "$test_response_file" "$test_payload_file" "$test_error_file"
+        exit 1
+    fi
+    test_curl_exit=0
+    test_http_code=$(curl -sS --max-time "$API_TIMEOUT_SECONDS" -X POST "$API_ENDPOINT" \
+        -H "Content-Type: application/json" -H "Authorization: Bearer $API_KEY" \
+        -d @"$test_payload_file" -o "$test_response_file" -w "%{http_code}" 2>>"$LOG_FILE") || test_curl_exit=$?
+    if ((test_curl_exit != 0)) || [[ "$test_http_code" != "200" ]] || ! jq -e 'type == "object" and (.error == null)' "$test_response_file" >/dev/null 2>&1; then
+        report_api_failure "API response-format check" "$test_http_code" "$test_curl_exit" "$test_response_file"
+        rm -f "$test_response_file" "$test_payload_file" "$test_error_file"
+        exit 1
+    fi
+    if test_candidate=$(python3 "$METADATA_HELPER" parse "$test_response_file" "$extracted_text" "connection-check.pdf" "$LLM_RESPONSE_FORMAT" pdf 2>"$test_error_file") && strict_response_format "$test_candidate" && [[ "$test_candidate" == "$test_expected" ]]; then
+        break
+    fi
+    cat "$test_error_file" >>"$LOG_FILE"
+    test_error=$(cat "$test_error_file")
+    test_error=${test_error:-synthetic publication metadata did not match the expected filename}
     echo "Preflight response: $(jq -c . "$test_response_file" 2>/dev/null)" >>"$LOG_FILE"
-    echo "Error: API did not satisfy LLM_RESPONSE_FORMAT=$LLM_RESPONSE_FORMAT. See the log for validation details; configure json_object or text explicitly for endpoints without schema support." | tee -a "$LOG_FILE"
-    rm -f "$test_response_file" "$test_payload_file"
+    test_finish_reason=$(jq -r '.choices[0].finish_reason // empty' "$test_response_file")
+    if [[ "$test_finish_reason" == "length" ]]; then
+        if ((request_max_tokens < LLM_MAX_OUTPUT_TOKENS && test_attempt < MAX_API_ATTEMPTS)); then
+            request_max_tokens=$((request_max_tokens * 2))
+            ((request_max_tokens > LLM_MAX_OUTPUT_TOKENS)) && request_max_tokens="$LLM_MAX_OUTPUT_TOKENS"
+            echo "Preflight output truncated; retrying with $request_max_tokens tokens." | tee -a "$LOG_FILE"
+            ((test_attempt++))
+            continue
+        fi
+        echo "Error: API preflight exhausted its output budget ($request_max_tokens tokens, $test_attempt attempt(s); finish_reason=length). Increase LLM_MAX_TOKENS and LLM_MAX_OUTPUT_TOKENS or reduce model reasoning using supported settings. See the log for details." | tee -a "$LOG_FILE"
+    else
+        ((test_invalid_attempts++))
+        if ((test_invalid_attempts < MAX_INVALID_RESPONSE_RETRIES && test_attempt < MAX_API_ATTEMPTS)); then
+            echo "Preflight metadata validation failed: $test_error. Retrying." | tee -a "$LOG_FILE"
+            test_prompt+=$'\nValidation feedback: '"$test_error"$'\nCorrect the response using the supplied synthetic evidence and required output format.'
+            ((test_attempt++))
+            continue
+        fi
+        echo "Error: API preflight metadata validation failed for LLM_RESPONSE_FORMAT=$LLM_RESPONSE_FORMAT: $test_error. See the log for details." | tee -a "$LOG_FILE"
+    fi
+    rm -f "$test_response_file" "$test_payload_file" "$test_error_file"
     exit 1
-fi
-rm -f "$test_response_file" "$test_payload_file"
+done
+rm -f "$test_response_file" "$test_payload_file" "$test_error_file"
 echo "API connection and response format verified." | tee -a "$LOG_FILE"
 if feature_enabled "$LOG_MODEL_METADATA"; then
     python3 "$METADATA_HELPER" server-info "$API_ENDPOINT" "$MODEL" "$API_KEY" "$LOG_FILE.model.json" 5 2>>"$LOG_FILE" || \
@@ -1217,7 +1256,8 @@ record_file_result() {
         --argjson transport "$transport_failures" --argjson seconds "$FILE_API_SECONDS" \
         --argjson prompt "$FILE_PROMPT_TOKENS" --argjson completion "$FILE_COMPLETION_TOKENS" \
         --arg fallback "$FILE_FALLBACK" --argjson errors "$FILE_VALIDATION_ERRORS" \
-        '{api_calls:$calls,invalid_responses:$invalid,validation_errors:$errors,transport_failures:$transport,api_seconds:$seconds,prompt_tokens:$prompt,completion_tokens:$completion,fallback:$fallback}')
+        --argjson online "$FILE_ONLINE_METADATA" \
+        '{api_calls:$calls,invalid_responses:$invalid,validation_errors:$errors,transport_failures:$transport,api_seconds:$seconds,prompt_tokens:$prompt,completion_tokens:$completion,fallback:$fallback,online_metadata_enriched:$online}')
     python3 "$METADATA_HELPER" metrics "$METRICS_FILE" "$FILE_SOURCE" "$candidate" "$outcome" \
         "$FILE_STARTED" "$stats" "${#MULTIMODAL_IMAGE_FILES[@]}" "$MODEL" "$LLM_RESPONSE_FORMAT"
     rm -f "${NATIVE_EVIDENCE_FILE:-}"
@@ -1300,6 +1340,7 @@ find "$INPUT_DIR" -type f \( -iname "*.pdf" -o -iname "*.epub" -o -iname "*.chm"
         FILE_PROMPT_TOKENS=0
         FILE_COMPLETION_TOKENS=0
         FILE_FALLBACK="none"
+        FILE_ONLINE_METADATA=false
         FILE_VALIDATION_ERRORS="[]"
         invalid_response_retries=0
         transport_failures=0
@@ -1373,7 +1414,7 @@ find "$INPUT_DIR" -type f \( -iname "*.pdf" -o -iname "*.epub" -o -iname "*.chm"
                     'Year must belong to this edition: prefer its explicit publication/edition date over an earlier copyright or reprint date. Never use citation years.' \
                     'First published 2026 proves the year, not First Edition. Page numbers are not volumes. Return null for edition and volume unless explicitly labelled. A translation can have a newer year than its original-language edition.' \
                     'Prefer a labelled ISBN for the source format (EPUB/ebook/digital/PDF), then ISBN-13, then ISBN-10. Never invent or repair ISBN digits.' \
-                    'Names must be real credited names, never Author, Author(s), Unknown, or other placeholders. Preserve their spelling.' \
+                    'Names must be real credited names, never Author, Author(s), Unknown, or other placeholders. Preserve their spelling. Exclude people credited only for contributions, forewords, introductions, or reviews. Do not label an author as an editor without an explicit editorial credit.' \
                     'If contributors cannot be found, return authors: []. If year or ISBN cannot be found, return null. Use recognizable source-filename metadata to fill gaps; never reject a book because metadata is incomplete.' \
                     'For JSON, cite the supplied evidence IDs for each present field in sources; missing fields have empty source arrays. Source filename has ID SOURCE_FILENAME. Images have individually labelled IDs.' \
                     'original_title must copy the source title. Set title_language to en, fr, es, or other. Preserve original wording for English/French/Spanish; title may translate other languages to English.' \
@@ -1479,13 +1520,7 @@ PY_DELAY
                 ((invalid_response_retries++))
                 FILE_VALIDATION_ERRORS=$(jq -c --arg error "$repair_feedback" '. + [$error]' <<<"$FILE_VALIDATION_ERRORS")
                 echo "Metadata validation failed on attempt $retry: $repair_feedback" | tee -a "$LOG_FILE"
-                if ((invalid_response_retries >= MAX_INVALID_RESPONSE_RETRIES || retry >= MAX_API_ATTEMPTS)) && new_name=$(source_filename_fallback); then
-                    echo "Using deterministic source-filename fallback: $new_name" | tee -a "$LOG_FILE"
-                    FILE_FALLBACK="source_filename"
-                    to_skip=false
-                    break
-                fi
-                if ((invalid_response_retries >= MAX_INVALID_RESPONSE_RETRIES)); then break; fi
+                if ((invalid_response_retries >= MAX_INVALID_RESPONSE_RETRIES || retry >= MAX_API_ATTEMPTS)); then break; fi
                 # Give identification retries additional evidence within the configured image cap.
                 if [[ "$finish_reason" != "length" ]]; then
                     expanded_head=$((LLM_HEAD_LINES + 100 * invalid_response_retries))
@@ -1502,8 +1537,30 @@ PY_DELAY
                 echo "Metadata extraction ended after $FILE_API_CALLS calls (bounded attempts/deadline)." >>"$LOG_FILE"
             fi
         else
-            # Filename-only publications still receive the canonical structure.
-            # Preserve explicit source fields and use NA for everything unavailable.
+            # No usable document evidence: try online identification before filename fallback.
+            to_skip=true
+        fi
+
+        if feature_enabled "$ENABLE_ONLINE_METADATA" && { [[ "$to_skip" == true ]] || [[ "$FILE_FALLBACK" == source_filename ]]; }; then
+            echo "Attempting online metadata identification before deterministic fallback..." | tee -a "$LOG_FILE"
+            if online_name=$(python3 "$SCRIPT_DIR/scripts/online_metadata.py" --recover-source "$filename" "$extracted_text" "$extension" "$ONLINE_METADATA_TIMEOUT_SECONDS" 2>>"$LOG_FILE") && strict_response_format "$online_name"; then
+                new_name="$online_name"
+                FILE_FALLBACK=online_metadata
+                FILE_ONLINE_METADATA=true
+                to_skip=false
+                echo "Using online metadata match: $new_name" | tee -a "$LOG_FILE"
+            else
+                echo "Online metadata identification unavailable or inconclusive." | tee -a "$LOG_FILE"
+            fi
+        fi
+
+        if [[ "$to_skip" == true ]] && ((invalid_response_retries > 0)) && new_name=$(source_filename_fallback); then
+            echo "Using deterministic source-filename fallback: $new_name" | tee -a "$LOG_FILE"
+            FILE_FALLBACK=source_filename
+            to_skip=false
+        fi
+
+        if [[ "$to_skip" == true && "$text_has_content" != true && ! -s "$NATIVE_EVIDENCE_FILE" ]] && ((${#MULTIMODAL_IMAGE_FILES[@]} == 0)); then
             new_name=$(python3 "$METADATA_HELPER" source "$filename" "$extracted_text" "$extension")
             new_name=$(clean_file_name "$new_name")
             new_name=$(ensure_source_volume "$new_name" "$filename")
@@ -1513,6 +1570,14 @@ PY_DELAY
                 FILE_FALLBACK="source_filename"
                 to_skip=false
                 echo "Using source filename with placeholders for unavailable metadata: $new_name" | tee -a "$LOG_FILE"
+            fi
+        fi
+
+        if [[ "$to_skip" == false && "$FILE_FALLBACK" == none ]] && feature_enabled "$ENABLE_ONLINE_METADATA"; then
+            if enriched_name=$(python3 "$SCRIPT_DIR/scripts/online_metadata.py" "$new_name" "$ONLINE_METADATA_TIMEOUT_SECONDS" 2>>"$LOG_FILE") && [[ "$enriched_name" != "$new_name" ]] && strict_response_format "$enriched_name"; then
+                new_name="$enriched_name"
+                FILE_ONLINE_METADATA=true
+                echo "Online metadata enrichment: $new_name" | tee -a "$LOG_FILE"
             fi
         fi
 

@@ -28,6 +28,8 @@ class WorkflowTests(unittest.TestCase):
         self.requests = []
         self.actions = []
         self.preflight_mode = None
+        self.preflight_requests = []
+        self.preflight_actions = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -39,9 +41,14 @@ class WorkflowTests(unittest.TestCase):
                 content = payload["messages"][-1]["content"]
                 prompt = content[0]["text"] if isinstance(content, list) else content
                 preflight = "Connection Check" in prompt
-                if not preflight:
+                if preflight:
+                    outer.preflight_requests.append(payload)
+                else:
                     outer.requests.append(payload)
-                action = (outer.preflight_mode if preflight else outer.actions.pop(0) if outer.actions else "valid")
+                if preflight:
+                    action = outer.preflight_actions.pop(0) if outer.preflight_actions else outer.preflight_mode
+                else:
+                    action = outer.actions.pop(0) if outer.actions else "valid"
                 if action in (429, 503, 401):
                     self.send_response(action)
                     self.send_header("Retry-After", "0")
@@ -64,10 +71,16 @@ class WorkflowTests(unittest.TestCase):
                     finish = "length"
                 elif action == "foreign_author":
                     data["authors"] = ["John Doe"]
+                elif action == "missing_citation":
+                    data["sources"]["year"] = []
+                elif action == "wrong_title":
+                    data.update(title="Different Publication", original_title="Different Publication")
                 body = {"model": "test-model", "choices": [{"message": {"content": json.dumps(data)}, "finish_reason": finish}],
                         "usage": {"prompt_tokens": 123, "completion_tokens": 80}}
                 if "response_format" not in payload:
                     body["choices"][0]["message"]["content"] = ("Connection Check" if preflight else "Learn by Doing") + " - Jane Smith (2024) [9780306406157]"
+                if action == "truncated":
+                    body["choices"][0]["message"] = {"content": "", "reasoning": "Mock reasoning exhausted the output budget"}
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -103,6 +116,7 @@ else:
         self.config = self.root / "test.conf"
         self.settings = dict(PROJ_DIR=str(self.root), API_ENDPOINT=f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions",
                              MODEL="test-model", API_KEY="", ENABLE_MULTIMODAL="false", LOG_MODEL_METADATA="false",
+                             ENABLE_ONLINE_METADATA="false",
                              API_RETRY_DELAY_SECONDS="0", API_RETRY_MAX_DELAY_SECONDS="0", MAX_API_TRANSPORT_RETRIES="2",
                              MAX_INVALID_RESPONSE_RETRIES="3", MAX_API_ATTEMPTS="4", API_FILE_DEADLINE_SECONDS="20",
                              API_TIMEOUT_SECONDS="5", LLM_RESPONSE_FORMAT="json_schema")
@@ -117,12 +131,12 @@ else:
         self.server.server_close()
         self.temp.cleanup()
 
-    def run_workflow(self, **env_changes):
+    def run_workflow(self, expected_returncode=0, **env_changes):
         self.config.write_text("\n".join(f"{k}={shlex.quote(str(v))}" for k, v in self.settings.items()) + "\n")
         env = dict(os.environ, RENAME_LLM_CONFIG=str(self.config), PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                    FAKE_RENDER_LOG=str(self.root / "renders.jsonl"), **env_changes)
         run = subprocess.run(["bash", str(ROOT / "rename-using-llm.sh"), str(self.books)], env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.returncode, expected_returncode, run.stdout + run.stderr)
         files = list((self.root / "logs").glob("*.metrics.jsonl"))
         self.metrics = [json.loads(line) for path in files for line in path.read_text().splitlines()]
         return run
@@ -189,6 +203,61 @@ else:
         self.run_workflow()
         self.assertTrue((self.books / "Learn by Doing - NA (NA) [NA].pdf").exists())
         self.assertEqual(self.metrics[0]["missing_metadata_fields"], 3)
+
+    def test_preflight_truncated_output_retries_with_larger_budget(self):
+        self.settings.update(LLM_MAX_TOKENS="1024", LLM_MAX_OUTPUT_TOKENS="3072")
+        self.preflight_actions = ["truncated", "truncated", "valid"]
+        (self.books / "original.pdf").write_text(TEXT)
+        run = self.run_workflow()
+        self.assertEqual([r["max_tokens"] for r in self.preflight_requests], [1024, 2048, 3072])
+        self.assertTrue(all(r["response_format"]["type"] == "json_schema" for r in self.preflight_requests))
+        self.assertIn("API connection and response format verified", run.stdout)
+        self.assertTrue((self.books / (CANONICAL + ".pdf")).exists())
+
+    def test_preflight_token_exhaustion_preserves_books(self):
+        self.settings.update(LLM_MAX_TOKENS="1024", LLM_MAX_OUTPUT_TOKENS="2048")
+        self.preflight_mode = "truncated"
+        source = self.books / "original.pdf"
+        source.write_text(TEXT)
+        run = self.run_workflow(expected_returncode=1)
+        self.assertEqual([r["max_tokens"] for r in self.preflight_requests], [1024, 2048])
+        self.assertIn("exhausted its output budget", run.stdout)
+        self.assertNotIn("endpoint does not support schemas", run.stdout)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(source.read_text(), TEXT)
+        self.assertEqual(list(self.books.iterdir()), [source])
+
+    def test_preflight_respects_attempt_cap(self):
+        self.settings.update(LLM_MAX_TOKENS="1024", LLM_MAX_OUTPUT_TOKENS="8192", MAX_API_ATTEMPTS="1")
+        self.preflight_mode = "truncated"
+        run = self.run_workflow(expected_returncode=1)
+        self.assertEqual(len(self.preflight_requests), 1)
+        self.assertIn("finish_reason=length", run.stdout)
+        self.assertEqual(self.requests, [])
+
+    def test_preflight_auth_failure_not_retried(self):
+        self.preflight_mode = 401
+        self.run_workflow(expected_returncode=1)
+        self.assertEqual(len(self.preflight_requests), 1)
+        self.assertEqual(self.requests, [])
+
+    def test_preflight_retries_missing_evidence_citation(self):
+        self.preflight_actions = ["missing_citation", "valid"]
+        run = self.run_workflow()
+        self.assertEqual(len(self.preflight_requests), 2)
+        self.assertIn("year needs an evidence source", self.preflight_requests[1]["messages"][-1]["content"])
+        self.assertIn("API connection and response format verified", run.stdout)
+
+    def test_preflight_persistent_missing_citation_preserves_books(self):
+        self.preflight_mode = "missing_citation"
+        self.settings.update(MAX_INVALID_RESPONSE_RETRIES="2")
+        source = self.books / "original.pdf"
+        source.write_text(TEXT)
+        run = self.run_workflow(expected_returncode=1)
+        self.assertEqual(len(self.preflight_requests), 2)
+        self.assertIn("year needs an evidence source", run.stdout)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(list(self.books.iterdir()), [source])
 
     def test_truncated_output_retry_increases_budget(self):
         (self.books / "original.pdf").write_text(TEXT)

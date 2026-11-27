@@ -180,6 +180,14 @@ class MetadataTests(unittest.TestCase):
         candidate = metadata.parse_metadata(data, EVIDENCE + "\nThird Edition", "source.pdf", [])
         self.assertNotIn("Second Edition", candidate)
 
+    def test_valid_but_wrongly_cited_print_isbn_corrected(self):
+        packet = EVIDENCE + "\n[TEXT_P2]\nISBN (print): 9780131103627\nISBN (ebook): 9780132350884"
+        self.assertTrue(metadata.parse_metadata(record(isbn="9780131103627"), packet, "source.pdf", [], "pdf").endswith("[9780132350884]"))
+    def test_secondary_contributor_and_unsupported_editor_role(self):
+        packet = EVIDENCE + "\n[TEXT_P2]\nJane Smith ; contributions by John Doe, Ph.D.\nContributions by\nJohn Doe, Ph.D."
+        data = record(authors=["Jane Smith", "John Doe"], contributor_role="editor")
+        self.assertEqual(metadata.parse_metadata(data, packet, "Learn by Doing - Jane Smith (2024) [9780306406157].pdf", []), "Learn by Doing - Jane Smith (2024) [9780306406157]")
+
     def test_invalid_model_isbn_uses_observed_number_or_na(self):
         self.assertIn("(2024)", metadata.parse_metadata(record(year="2019"), EVIDENCE, "source.pdf", []))
         self.assertTrue(metadata.parse_metadata(record(isbn="9780306406158"), EVIDENCE, "source.pdf", []).endswith("[9780306406157]"))
