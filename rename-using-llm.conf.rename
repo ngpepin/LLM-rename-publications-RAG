@@ -1,7 +1,7 @@
 # Copy to rename-using-llm.conf and set your endpoint/model and project directory.
 PROJ_DIR="/path/to/rename-ebooks"
 API_ENDPOINT="http://localhost:11434/v1/chat/completions"
-MODEL="your-model"
+MODEL="minicpm-v4.6:latest"
 API_KEY=""
 
 LLM_RESPONSE_FORMAT=json_schema

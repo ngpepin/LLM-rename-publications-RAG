@@ -1,0 +1,24 @@
+[package]
+name = "rename-ebooks-mcp"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Local MCP server for bibliographic ebook renaming"
+
+[dependencies]
+serde_json = "1.0"
+tempfile = "3.27"
+regex = "1.13"
+unicode-normalization = "0.1"
+base64 = "0.22"
+ureq = { version = "3.5", features = ["json"] }
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+roxmltree = "0.20"
+pdf-extract = "0.10"
+lopdf = { version = "0.38", default-features = false }
+mobi = "0.8"
+libchm = "0.3.1"
+html2text = "0.17"
+hayro = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

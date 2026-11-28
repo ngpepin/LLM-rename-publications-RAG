@@ -6,6 +6,8 @@ This repository is a Bash-first toolkit for normalizing ebook/publication filena
 
 The current primary workflow is the Bash implementation. The older LangChain implementation is retained as an auxiliary/legacy path and is not the source of truth for the main rename behavior.
 
+The repository also provides an independent native Rust MCP server in `Rust-MCP/`, usable directly by MCP clients such as Hermes Agent or through the root `rename-using-llm-mcp.sh` launcher. The Rust implementation does not invoke the legacy Bash/Python processing engine.
+
 ## Primary Entry Points
 
 - `rename-ebooks.sh`
@@ -14,12 +16,28 @@ The current primary workflow is the Bash implementation. The older LangChain imp
   Preferred end-to-end workflow. Defaults to the LLM rename flow and then runs format converters where applicable.
 - `rename-using-llm.sh`
   Primary content-based renamer. Reads publication evidence from the source file, calls an OpenAI-compatible chat-completions endpoint, validates/repairs the response, archives the original, and renames the working copy in place.
+- `rename-using-llm-mcp.sh`
+  Alternative one-shot launcher for the Rust MCP server. Starts a private stdio server, invokes the recursive rename workflow, reports progress and JSON results, and shuts down the server. Applies changes by default; use `--preview` for read-only operation.
 - `rename-using-ebooks-tools.sh`
   Alternate metadata-based path using the `didc/ebook-tools:latest` Docker image and the repository's ebook-tools support scripts.
 - `convert-epub-to-pdf.sh`, `convert-mobi-to-pdf.sh`, `convert-chm-to-pdf.sh`, `convert-azw3-to-pdf.sh`
   Format-specific conversion helpers.
 - `install-update.sh`
   Host dependency checker/installer entry point. `--check` and `--dry-run` must remain non-mutating.
+
+## Rust MCP Server
+
+The standalone `Rust-MCP/` component has its own configuration, installer, implementation and tests. Follow [Rust-MCP/AGENTS.md](Rust-MCP/AGENTS.md) when changing this component.
+
+Documentation:
+
+- [Rust MCP README](Rust-MCP/README.md) — architecture, installation, configuration, tool schemas and limitations.
+- [Hermes integration walkthrough](Rust-MCP/WALKTHROUGH.md) — client registration and usage.
+- [Rust MCP release notes](Rust-MCP/RELEASE-v1.0.md) — version and compatibility information.
+
+Keep runtime processing native Rust, reserve stdout for MCP JSON-RPC, and send progress diagnostics to stderr. Direct MCP calls default to preview and require explicit `apply=true`; the root launcher explicitly requests apply unless `--preview` is supplied. Preserve original archives, collision safety and truthful rename/conversion reporting. Do not stop shared Ollama instances. The MCP server uses `Rust-MCP/config.json` and compiled defaults independently of the Bash configuration.
+
+Do not assume complete behavioral parity: MCP failures retain their source files in place, and native MOBI/CHM conversion is currently text-only and ASCII-limited. For MCP changes, run `cargo fmt --check`, `cargo test --locked`, Clippy and, when relevant, rebuild the release executable. For launcher changes, also run Bash syntax checks and ShellCheck. Keep both documentation sets synchronized without changing the primary Bash workflow unintentionally.
 
 ## Canonical Filename Contract
 

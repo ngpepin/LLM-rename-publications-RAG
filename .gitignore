@@ -35,7 +35,10 @@ rename
 HOLD
 PARK
 Originals
-.loupe
+.loupe/
+.claude/
+.mdexplore-*
+.pdfexplore-*
 .cortex/
 automotive-security-rename-manifest.json
 CLAUDE.md

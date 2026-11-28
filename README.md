@@ -137,6 +137,8 @@ The conversion pass recursively visits directories under the target while prunin
 - `rename-ebooks.sh` — repository-root launcher; forwards to `rename.sh`
 - `rename.sh` — preferred end-to-end rename + conversion wrapper
 - `rename-using-llm.sh` — primary LLM-based rename implementation
+- `rename-using-llm-mcp.sh` — alternative launcher for the native Rust MCP server
+- [`Rust-MCP/`](Rust-MCP/README.md) — standalone Rust MCP server, installer, configuration and documentation
 - `rename-using-ebooks-tools.sh` — alternate Docker/ebook-tools metadata flow
 - `rename-using-llm.conf` — LLM endpoint/model/features configuration
 - `rename-using-ebooks-tools.conf` — ebook-tools wrapper configuration
@@ -301,6 +303,33 @@ API_RETRY_MAX_DELAY_SECONDS=30
 Invalid-output retries receive the previous output and the specific validation failure. Identification retries expand evidence within configured limits; truncated output increases the output budget up to `LLM_MAX_OUTPUT_TOKENS`. Transport failures and transient HTTP 408/425/429/500/502/503/504 responses use bounded exponential backoff with jitter and `Retry-After`. Authentication/request failures are not retried. `MAX_API_ATTEMPTS` caps all extraction calls, while the per-file deadline bounds the API/retry phase (not document conversion). Retry delays are capped at 60 seconds or less. Preflight uses a synthetic publication with an explicit expected response, checks the exact expected filename, and separately retries `finish_reason=length` by doubling the output budget up to `LLM_MAX_OUTPUT_TOKENS`. Metadata validation failures receive targeted feedback up to `MAX_INVALID_RESPONSE_RETRIES`; all preflight attempts are capped by `MAX_API_ATTEMPTS` with `API_TIMEOUT_SECONDS` per call. Transport and request failures stop immediately. No books are touched until preflight succeeds. Reasoning models can exhaust the output budget before generating visible metadata; try `LLM_MAX_TOKENS=4096` and `LLM_MAX_OUTPUT_TOKENS=8192`. On compatible Ollama models, `LLM_REASONING_EFFORT=none` can disable unnecessary reasoning; this was verified with MiniCPM-V 4.6. Token exhaustion or missing evidence citations alone do not establish unsupported JSON schemas.
 
 `RENAME_LLM_CONFIG=/path/to/config.conf` selects an alternate configuration without editing the repository's local configuration.
+
+## Rust MCP launcher
+
+The alternative `rename-using-llm-mcp.sh` starts a private Rust MCP server, initializes its stdio connection, processes the specified directory recursively, and shuts down the server automatically. Hermes is not required. The existing Bash renamer remains unchanged.
+
+The server can also be registered directly with Hermes Agent or another stdio MCP client. Its five tools provide configuration inspection and updates, configuration reset, publication inventory, and preview/apply renaming. Publication extraction, inference requests, metadata validation and file operations execute natively in Rust without a Python processing engine. The default model is `minicpm-v4.6:latest` through Ollama.
+
+### MCP documentation
+
+- [Server README](Rust-MCP/README.md) — installation, architecture, configuration, tools and limitations.
+- [Hermes integration walkthrough](Rust-MCP/WALKTHROUGH.md) — setup and usage with MCP clients.
+- [Component AGENTS.md](Rust-MCP/AGENTS.md) — development and verification guidelines.
+- [Release notes v1.0.0](Rust-MCP/RELEASE-v1.0.md) — release features and compatibility.
+
+### Command-line usage
+
+```bash
+./rename-using-llm-mcp.sh --preview /path/to/books
+./rename-using-llm-mcp.sh /path/to/books
+./rename-using-llm-mcp.sh --overrides /path/to/settings.json /path/to/books
+```
+
+The default invocation applies changes; `--preview` leaves source files untouched. The launcher requires Bash and jq, builds the Rust release binary with Cargo if missing, and uses `Rust-MCP/config.json` or the compiled MCP defaults, not the legacy Bash configuration. An accessible configured model endpoint is still required. It prints a JSON result and exits nonzero on processing failures. It does not stop Ollama or other MCP instances. See [Rust-MCP/README.md](Rust-MCP/README.md) for format-conversion limitations and configuration details.
+
+During processing, the MCP launcher displays live progress on stderr: publication counts, current file, extraction and inference stages, API attempts, online metadata lookup, rename outcomes, percentage completed and elapsed time. The final JSON result remains on stdout for automation or redirection.
+
+Completion messages identify whether metadata came from the LLM alone, online lookup, deterministic recovery or a combination. Changed filenames appear in bold green on supported terminals. The JSON summary includes per-file outcomes, rename and conversion methods, and aggregate method counts. Unlike the primary Bash workflow, MCP failures retain source files in place; MOBI/CHM conversion currently produces text-only PDFs and rejects unsupported non-ASCII text.
 
 ## Usage
 

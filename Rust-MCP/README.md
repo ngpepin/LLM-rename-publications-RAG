@@ -1,0 +1,58 @@
+# Rename Ebooks MCP — v1.0.0
+
+A local Rust MCP server exposing the repository's LLM-assisted publication renaming workflow to Hermes Agent and other stdio MCP clients.
+
+## Architecture
+
+The server implements bibliographic extraction, PDF rendering, HTTP requests, validation, catalog lookup and file operations in Rust. No Python, Bash processing engine, Calibre, Poppler, jq or curl is invoked at runtime. The executable uses compiled Rust libraries and the bundled ring cryptographic implementation.
+
+Supported inputs: PDF, EPUB, MOBI and CHM. PDF and EPUB retain their format. MOBI and CHM conversion produces a text-only PDF, not a layout-preserving reproduction; images and formatting are not retained, and unsupported non-ASCII text causes conversion to fail without deleting the source. The canonical name is `Title - Author(s) (YYYY|NA) [ISBN|NA].ext`. Originals are archived before successful renames.
+
+## Installation
+
+On Linux, from this directory:
+
+```bash
+./install-update.sh --check
+./install-update.sh
+```
+
+The installer checks Rust/Cargo and a C compiler/linker. Rust 1.95 or newer is required. It builds the locked release binary at `target/release/rename-ebooks-mcp`. Existing settings are not overwritten. `--dry-run` is non-mutating; `--yes` authorizes missing apt package installation. Install Ollama separately if using the default local endpoint, then ensure `minicpm-v4.6:latest` is available.
+
+## Configuration
+
+`config.defaults.json` contains the active settings captured from the parent workflow at implementation time. Its defaults are compiled into the binary. No parent configuration is loaded at runtime. Optional `config.json` in this directory contains only overrides. The `PROJ_DIR` default is intentionally relocated to this component (`.`), rather than retaining a machine-specific parent path. Applied-run logs are stored under `PROJ_DIR/logs/run-*/`. Set `RENAME_MCP_HOME` to the absolute directory containing this component and optional local configuration when relocating the binary.
+
+Default endpoint: `http://localhost:11434/v1/chat/completions`; model: `minicpm-v4.6:latest`; response format: `json_schema`; temperature: `0`; output token limits: `4096` and `8192`; reasoning effort: `none`; online metadata and text-first multimodal extraction enabled. See the defaults file for every available setting.
+
+Configuration precedence: compiled defaults, local `config.json`, session overrides, per-call overrides. Unknown keys and invalid values are rejected atomically. JSON booleans must be booleans and numeric settings must be numbers. `LLM_SEED` is an integer string or empty. Keys are not returned in clear text by configuration tools. Store credentials in a private local configuration file, not a chat transcript.
+
+## MCP tools
+
+| Tool | Arguments | Behavior |
+|---|---|---|
+| `get_config` | `{}` | Read effective settings, redacting API key |
+| `set_config` | `settings` object | Update session settings atomically |
+| `reset_config` | `{}` | Reload defaults and local config |
+| `list_books` | `path` | Read-only recursive inventory |
+| `rename_books` | `path`, optional `apply`, optional `overrides` | Preview or execute directory workflow |
+
+Preview is read-only and does not copy source ebooks. It performs inference and optional online lookups, and tests conversion in a temporary file. Apply mode explicitly archives originals in sibling `Originals/` directories. Failed inputs remain in place. Inspect `success`, `processed`, `failures`, and per-file diagnostics.
+
+The server is local, serial and synchronous. Large batches can exceed client timeouts. Do not blindly retry a timed-out apply call: inspect the filesystem and logs first. Preview candidates are advisory, not a committed rename plan, and a subsequent apply performs inference again. Unlike the standalone parent workflow, the MCP engine does not stop the shared Ollama model after each invocation.
+
+## Security and privacy
+
+Run as an ordinary trusted local user. The server has access to directories writable by that account; it is not a filesystem sandbox or a remotely authenticated service. Do not expose it to untrusted clients. Explicit apply authorization is the client's responsibility. Publication excerpts/images go to the configured model endpoint; online catalog providers receive bibliographic search hints. Disable `ENABLE_ONLINE_METADATA` for offline processing. Logs may contain private metadata. Do not run concurrent renamers against the same directory.
+
+## Development
+
+```bash
+cargo fmt --check
+cargo test --locked
+bash -n install-update.sh
+```
+
+See [WALKTHROUGH.md](WALKTHROUGH.md) for Hermes integration, [AGENTS.md](AGENTS.md) for maintenance rules, and [RELEASE-v1.0.md](RELEASE-v1.0.md) for release notes. MIT licensed.
+
+Repeat runs preserve matching existing subtitles and recover known authors, years and checksum-valid ISBNs when the new response omits them. Conflicting evidence is not blindly merged. Unchanged files are not archived again. PDF text extraction is bounded to front-matter scan pages, and individual page parser failures do not discard other readable pages. The JSON result identifies existing metadata recovery.
