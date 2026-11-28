@@ -73,7 +73,7 @@ echo "Renaming ebooks in $TARGET_DIR"
 if [[ "$RENAME_MODE" == "ebook-tools" ]]; then
     "$SCRIPT_DIR/rename-using-ebooks-tools.sh" "$TARGET_DIR"
 else
-    "$SCRIPT_DIR/rename-using-llm.sh" "$TARGET_DIR"
+    "$SCRIPT_DIR/rename-using-llm-mcp.sh" "$TARGET_DIR"
 fi
 
 echo "Converting renamed non-PDF files to PDF where applicable"

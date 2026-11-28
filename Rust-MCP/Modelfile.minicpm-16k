@@ -1,0 +1,2 @@
+FROM minicpm-v4.6:latest
+PARAMETER num_ctx 16384

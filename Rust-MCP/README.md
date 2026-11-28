@@ -56,3 +56,9 @@ bash -n install-update.sh
 See [WALKTHROUGH.md](WALKTHROUGH.md) for Hermes integration, [AGENTS.md](AGENTS.md) for maintenance rules, and [RELEASE-v1.0.md](RELEASE-v1.0.md) for release notes. MIT licensed.
 
 Repeat runs preserve matching existing subtitles and recover known authors, years and checksum-valid ISBNs when the new response omits them. Conflicting evidence is not blindly merged. Unchanged files are not archived again. PDF text extraction is bounded to front-matter scan pages, and individual page parser failures do not discard other readable pages. The JSON result identifies existing metadata recovery.
+
+## MiniCPM-V 4.6 context tuning
+
+The optional `Modelfile.minicpm-16k` provides a dedicated 16384-token context alias without changing the original model or global Ollama settings. Create it with `ollama create minicpm-v4.6:ebook-16k -f Rust-MCP/Modelfile.minicpm-16k` from the repository root. In local config.json set MODEL to the alias, LLM_EXPECTED_CONTEXT_TOKENS to 16384, LLM_MAX_TOKENS to 1024, LLM_MAX_OUTPUT_TOKENS to 2048, and optionally LLM_SEED to the string 42. Expected context is advisory; actual allocation is controlled by Ollama. Progress output reports usage when supplied by the API. Compiled defaults remain portable and do not require the alias.
+
+Research: https://github.com/OpenBMB/MiniCPM-V ; https://docs.ollama.com/context-length ; https://docs.ollama.com/api/openai-compatibility . Live synthetic testing on RTX 4080 Laptop Q4_K_M: 1518-token inputs succeeded at 4K, 8K and 16K; a 7224-token input exceeded 4K, while 8K and 16K both recovered the title, author and ISBN but returned an incorrect year. Larger context prevents overflow, not hallucinations. The stress fixture was synthetic, not a real-book accuracy benchmark.

@@ -138,6 +138,14 @@ pub fn identify(
                     .read_json::<Value>()
                     .map_err(|_| "Invalid API JSON".to_owned());
                 let candidate = parsed.and_then(|v| {
+ if let Some(prompt) = v["usage"]["prompt_tokens"].as_u64() {
+ let completion = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+ let expected = number(c, "LLM_EXPECTED_CONTEXT_TOKENS");
+ crate::progress(format_args!(" LLM tokens: input={prompt}, output={completion}, expected context={expected}"));
+ if expected > 0 && prompt.saturating_add(tokens) > expected {
+ crate::progress(format_args!(" Warning: input plus requested output budget exceeds expected context."));
+ }
+ }
                     if v["choices"][0]["finish_reason"] == "length" {
                         tokens = (tokens.saturating_mul(2)).min(number(c, "LLM_MAX_OUTPUT_TOKENS"));
                         return Err("Model output truncated".into());

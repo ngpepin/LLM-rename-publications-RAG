@@ -176,8 +176,13 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
     for (index, source) in files.iter().enumerate() {
         let start = Instant::now();
         let current = index + 1;
+        let (pink, reset) = if crate::progress_color() {
+            ("\x1b[1;95m", "\x1b[0m")
+        } else {
+            ("", "")
+        };
         crate::progress(format_args!(
-            "\n[{current}/{total}] Processing: {:?}",
+            "\n[{current}/{total}] Processing: {pink}{:?}{reset}",
             source
         ));
         let ext = source.extension().unwrap().to_string_lossy().to_lowercase();
@@ -323,8 +328,13 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
                     "  {action} ({method}): {verb} to {green}{safe}{reset}"
                 ));
             } else {
+                let (yellow, reset) = if crate::progress_color() {
+                    ("\x1b[1;33m", "\x1b[0m")
+                } else {
+                    ("", "")
+                };
                 crate::progress(format_args!(
-                    "  {action} ({method}): unchanged — already has the selected filename"
+                    "  {action} ({method}): {yellow}unchanged — already has the selected filename{reset}"
                 ));
             }
         } else {

@@ -23,7 +23,7 @@ Usage: rename-ebooks.sh [-l|--llm | -e|--ebook-tools] /path/to/books
 Runs the project's main rename-and-convert workflow.
 
 Options:
-  -l, --llm          Use the LLM rename flow (default)
+  -l, --llm          Use the LLM/MCP rename flow (default)
   -e, --ebook-tools  Use the ebook-tools metadata flow
   -h, --help         Show this help and exit
 EOF
