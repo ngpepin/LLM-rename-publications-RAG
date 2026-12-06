@@ -111,3 +111,7 @@ Verify the working files and sibling `Originals/` directories. EPUB and PDF reta
 The server operates with the local user's filesystem permissions. Only connect trusted clients and use explicit paths. No remote listener or authentication service is installed.
 
 On repeat runs, matching existing bibliographic filenames serve as secondary evidence for missing fields and subtitles. Unchanged publications are not archived again. Review preview results before applying, especially for previously malformed filenames.
+
+Standalone numeric edition or volume values are ignored. Previously generated trailing comma-number suffixes are not restored through subtitle recovery. Explicit bibliographic labels such as Volume 1 and First Edition remain supported.
+
+PDF identification also considers embedded title and author metadata. Fragmented letter-spaced titles are rejected and retried rather than used as filenames. Exhausted retries leave the source in place.

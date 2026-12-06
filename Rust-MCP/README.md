@@ -57,6 +57,10 @@ See [WALKTHROUGH.md](WALKTHROUGH.md) for Hermes integration, [AGENTS.md](AGENTS.
 
 Repeat runs preserve matching existing subtitles and recover known authors, years and checksum-valid ISBNs when the new response omits them. Conflicting evidence is not blindly merged. Unchanged files are not archived again. PDF text extraction is bounded to front-matter scan pages, and individual page parser failures do not discard other readable pages. The JSON result identifies existing metadata recovery.
 
+Standalone numeric edition or volume values (such as `1`) are ignored rather than appended to titles. Explicit supported edition and volume labels are retained. Repeat-run metadata recovery does not restore a trailing comma-number suffix from an older filename when recovering a longer title.
+
+Embedded PDF title and author metadata is supplied as `PDF_METADATA` evidence. Titles containing sustained fragmented letter spacing are rejected, triggering the existing bounded inference retry and visual fallback when enabled. Running headers and section headings are not publication titles. If validation cannot establish a readable title, the source remains unchanged.
+
 ## MiniCPM-V 4.6 context tuning
 
 The optional `Modelfile.minicpm-16k` provides a dedicated 16384-token context alias without changing the original model or global Ollama settings. Create it with `ollama create minicpm-v4.6:ebook-16k -f Rust-MCP/Modelfile.minicpm-16k` from the repository root. In local config.json set MODEL to the alias, LLM_EXPECTED_CONTEXT_TOKENS to 16384, LLM_MAX_TOKENS to 1024, LLM_MAX_OUTPUT_TOKENS to 2048, and optionally LLM_SEED to the string 42. Expected context is advisory; actual allocation is controlled by Ollama. Progress output reports usage when supplied by the API. Compiled defaults remain portable and do not require the alias.

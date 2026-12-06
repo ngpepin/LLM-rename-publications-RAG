@@ -1,10 +1,14 @@
+//! Bibliographic normalization, evidence validation and deterministic metadata recovery.
+
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
+// Fields that require evidence citations in structured model responses.
 pub const FIELDS: [&str; 6] = ["title", "authors", "edition", "volume", "year", "isbn"];
 
+// Normalize accents, case, punctuation and whitespace for evidence and catalogue comparisons.
 pub fn folded(s: &str) -> String {
     s.nfkd()
         .filter(|c| !is_combining_mark(*c))
@@ -16,6 +20,7 @@ pub fn folded(s: &str) -> String {
         .join(" ")
 }
 
+// Normalize ISBN-10 or ISBN-13 and reject values with invalid check digits.
 pub fn isbn(s: &str) -> Option<String> {
     let s = s.trim().to_uppercase();
     let s = s.strip_prefix("URN:ISBN:").unwrap_or(&s);
@@ -55,6 +60,7 @@ pub fn isbn(s: &str) -> Option<String> {
     valid.then_some(s)
 }
 
+// Extract labelled ISBNs, prefer the source format and reject ties between equally ranked identifiers.
 pub fn observed_isbn(text: &str, extension: &str) -> Option<String> {
     let pattern = Regex::new(r"(?im)\bISBN(?:[- ]?1[03])?(?:[ \t]*\([^\n)]*\))?[ \t]*:?[ \t]*(?:\n[ \t]*)?([0-9Xx][0-9Xx –—-]{8,}[0-9Xx])").unwrap();
     let mut ranked = BTreeMap::new();
@@ -65,6 +71,7 @@ pub fn observed_isbn(text: &str, extension: &str) -> Option<String> {
                 .find('\n')
                 .map_or(text.len(), |n| hit.end() + n);
             let line = text[hit.start()..end].to_lowercase();
+            // Rank exact-format identifiers above other digital and unqualified ISBNs.
             let score = if line.contains(extension) {
                 100
             } else if ["ebook", "e-book", "electronic", "digital", "pdf", "epub"]
@@ -87,6 +94,7 @@ pub fn observed_isbn(text: &str, extension: &str) -> Option<String> {
     winners.next().is_none().then_some(first)
 }
 
+// Recover a unique publication year from explicit release or copyright statements.
 pub fn observed_year(text: &str) -> Option<String> {
     let year = Regex::new(r"\b(?:1[5-9]|20|21)\d{2}\b").unwrap();
     let published = Regex::new(r"(?i)\b(?:published|publication date|first release)\s*(?:(?:in|on)\s+|:\s*)?((?:1[5-9]|20|21)\d{2})").unwrap();
@@ -110,6 +118,7 @@ pub fn observed_year(text: &str) -> Option<String> {
             }
         }
     }
+    // Explicit publication dates take precedence over copyright dates.
     if !releases.is_empty() {
         years = releases;
     }
@@ -120,6 +129,7 @@ pub fn observed_year(text: &str) -> Option<String> {
     }
 }
 
+// Build a strict metadata schema with citations restricted to supplied evidence IDs.
 pub fn schema(ids: &[String]) -> Value {
     let mut refs = serde_json::Map::new();
     for field in FIELDS {
@@ -133,6 +143,7 @@ pub fn schema(ids: &[String]) -> Value {
         "status":{"type":"string","enum":["identified","unidentified"]},"title":nullable,"original_title":nullable,"title_language":{"type":"string","enum":["en","fr","es","other"]},"authors":{"type":"array","items":{"type":"string"}},"contributor_role":{"type":"string","enum":["author","editor"]},"edition":nullable,"volume":nullable,"year":nullable,"isbn":nullable,"sources":{"type":"object","additionalProperties":false,"required":FIELDS,"properties":refs}}})
 }
 
+// Canonical bibliographic fields used to construct the destination filename.
 #[derive(Clone, Debug)]
 pub struct Book {
     pub title: String,
@@ -142,6 +153,7 @@ pub struct Book {
 }
 
 impl Book {
+    // Read a recognizable existing filename after removing collision suffixes and leading year prefixes.
     pub fn from_existing_stem(stem: &str) -> Option<Self> {
         let suffix = Regex::new(r"\]_[0-9]+$").unwrap();
         let stem = suffix.replace(stem, "]");
@@ -157,17 +169,23 @@ impl Book {
     // Existing filenames are weaker evidence than explicit document metadata.
     // Recover missing fields only when the publication identities agree.
     pub fn recover_existing(&mut self, previous: &Self) -> bool {
+        if fragmented_title(&previous.title) {
+            return false;
+        }
         let edition = Regex::new(
             r"(?i),?\s+(?:first|second|third|fourth|fifth|[0-9]+(?:st|nd|rd|th)) edition$",
         )
         .unwrap();
-        let old_title = folded(&previous.title);
+        let numeric_suffix = Regex::new(r",\s*[0-9]+$").unwrap();
+        let previous_title = numeric_suffix.replace(&previous.title, "");
+        let old_title = folded(&previous_title);
         let new_title = folded(&self.title);
         let new_base = folded(&edition.replace(&self.title, ""));
-        let old_base = folded(&edition.replace(&previous.title, ""));
+        let old_base = folded(&edition.replace(&previous_title, ""));
         if old_title.is_empty() || new_title.is_empty() {
             return false;
         }
+        // Match whole-word title prefixes to avoid treating partial words as identical titles.
         let prefix_match =
             |a: &str, b: &str| a == b || a.strip_prefix(b).is_some_and(|s| s.starts_with(' '));
         let same_isbn = self.isbn != "NA" && self.isbn == previous.isbn;
@@ -181,6 +199,7 @@ impl Book {
         let conflicting_author = self.authors != "NA"
             && previous.authors != "NA"
             && folded(&self.authors) != folded(&previous.authors);
+        // Reject conflicting identities unless the permitted matching rules establish continuity.
         if conflicting_isbn
             || (!same_isbn
                 && (conflicting_author
@@ -192,6 +211,7 @@ impl Book {
         {
             return false;
         }
+        // Restore a matching longer title and fill missing fields without replacing populated scalar fields.
         let mut changed = false;
         if old_title.len() > new_title.len()
             && (prefix_match(&old_title, &new_title)
@@ -200,7 +220,7 @@ impl Book {
                     && old_title.strip_prefix(&old_base) == new_title.strip_prefix(&new_base)
                     && prefix_match(&old_base, &new_base)))
         {
-            self.title.clone_from(&previous.title);
+            self.title = previous_title.into_owned();
             changed = true;
         }
         if self.authors == "NA" && previous.authors != "NA" {
@@ -217,9 +237,13 @@ impl Book {
         }
         changed
     }
+    // Parse the canonical filename stem using the final bibliographic author separator.
     pub fn parse(s: &str) -> Result<Self, String> {
         let re = Regex::new(r"^(.+) - (.+) \((\d{4}|NA)\) \[([^\[\]]+)\]$").unwrap();
         let m = re.captures(s.trim()).ok_or("invalid canonical filename")?;
+        if fragmented_title(&m[1]) {
+            return Err("Title contains fragmented letter spacing; identify the actual publication title from native metadata or cover evidence".into());
+        }
         if contaminated_field(&m[1]) || contaminated_field(&m[2]) {
             return Err(
                 "nested bibliographic filename or stray bracket in title/contributor".into(),
@@ -232,6 +256,7 @@ impl Book {
             isbn: isbn(&m[4]).unwrap_or_else(|| "NA".into()),
         })
     }
+    // Build a normalized filename stem without its format extension.
     pub fn candidate(&self) -> String {
         format!(
             "{} - {} ({}) [{}]",
@@ -243,12 +268,37 @@ impl Book {
     }
 }
 
+// Detect sustained letter-spacing artifacts without rejecting ordinary initials or acronyms.
+fn fragmented_title(s: &str) -> bool {
+    let mut singles = 0;
+    let mut total = 0;
+    let mut run = 0;
+    for word in s.split_whitespace() {
+        let letters = word.trim_matches(|c: char| !c.is_alphabetic());
+        if letters.is_empty() {
+            continue;
+        }
+        total += 1;
+        if letters.chars().count() == 1 {
+            singles += 1;
+            run += 1;
+            if run >= 5 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    singles >= 6 && singles * 2 >= total
+}
+
 // Brackets are reserved for the final ISBN field. In particular, never
 // accept a previously generated bibliographic filename as the title.
 fn contaminated_field(s: &str) -> bool {
     s.contains(['[', ']', '{', '}'])
 }
 
+// Apply title casing while preserving canonical technical terms and short uppercase acronyms.
 fn title_case(s: &str) -> String {
     let terms: BTreeMap<_, _> = include_str!("../canonical-title-terms.txt")
         .lines()
@@ -295,6 +345,7 @@ fn title_case(s: &str) -> String {
         .into_owned()
 }
 
+// Remove control characters and unsafe filename punctuation, then collapse whitespace.
 fn clean(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -312,6 +363,7 @@ fn clean(s: &str) -> String {
         .to_owned()
 }
 
+// Treat absent, blank and placeholder model values as unknown metadata.
 fn scalar<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v[key].as_str().map(str::trim).filter(|s| {
         !s.is_empty()
@@ -322,6 +374,7 @@ fn scalar<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     })
 }
 
+// Check model citations, normalize supported fields and recover metadata directly from document evidence.
 pub fn validate(
     v: &Value,
     sources: &BTreeMap<String, String>,
@@ -331,6 +384,7 @@ pub fn validate(
     if v["status"] != "identified" {
         return Err("publication unidentified".into());
     }
+    // Resolve each citation to actual text or an image included in the request.
     let mut cited = BTreeMap::new();
     for f in FIELDS {
         let ids = v["sources"][f]
@@ -356,9 +410,13 @@ pub fn validate(
     }
     let title = scalar(v, "title").ok_or("missing title")?;
     let original = scalar(v, "original_title").unwrap_or(title);
+    if fragmented_title(title) || fragmented_title(original) {
+        return Err("Title contains fragmented letter spacing; use the actual publication title from native metadata, cover or title page, not a running header or section heading".into());
+    }
     if contaminated_field(title) || contaminated_field(original) {
         return Err("Title contains stray brackets or embedded bibliographic metadata; return the publication title only".into());
     }
+    // Require a text match unless the model cites a supplied image; image contents are not independently verified here.
     let (text, img) = &cited["title"];
     if !img && !folded(text).contains(&folded(original)) {
         return Err("title not supported by cited evidence".into());
@@ -369,6 +427,7 @@ pub fn validate(
         original
     }
     .to_owned();
+    // Exclude filename text from document-wide deterministic metadata recovery.
     let identity = sources
         .iter()
         .filter(|(k, _)| k.as_str() != "SOURCE_FILENAME")
@@ -377,6 +436,7 @@ pub fn validate(
         .join("\n");
     let (text, img) = &cited["authors"];
     let names = v["authors"].as_array().ok_or("authors must be an array")?;
+    // Keep contributors supported by cited text, other document text or cited visual evidence.
     let mut authors = Vec::new();
     for n in names {
         let n = n.as_str().ok_or("invalid author")?.trim();
@@ -391,6 +451,7 @@ pub fn validate(
             authors.push(n);
         }
     }
+    // Format up to three credited contributors and abbreviate longer lists.
     let mut credit = if authors.is_empty() {
         "NA".into()
     } else {
@@ -416,20 +477,33 @@ pub fn validate(
             " (Editors)"
         });
     }
+    // Ignore unlabelled numeric markers, even when a cited page contains the number.
+    // Keep explicitly labelled editions and volumes supported by the existing evidence checks.
+    let mut marker_filtered = false;
     for field in ["volume", "edition"] {
         if let Some(mark) = scalar(v, field) {
             if contaminated_field(mark) {
                 return Err("Edition or volume contains stray brackets".into());
             }
-            let (text, img) = &cited[field];
-            if (*img || folded(text).contains(&folded(mark)))
-                && !folded(&title).contains(&folded(mark))
+            let normalized = folded(mark);
+            if normalized.is_empty()
+                || normalized
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c.is_whitespace())
             {
+                marker_filtered = true;
+                continue;
+            }
+            let (text, img) = &cited[field];
+            let contains_marker =
+                |s: &str| format!(" {} ", folded(s)).contains(&format!(" {normalized} "));
+            if (*img || contains_marker(text)) && !contains_marker(&title) {
                 title.push_str(", ");
                 title.push_str(mark);
             }
         }
     }
+    // Prefer deterministic publication dates before accepting a cited model-supplied year.
     let year = observed_year(&identity)
         .or_else(|| {
             scalar(v, "year")
@@ -441,6 +515,7 @@ pub fn validate(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "NA".into());
+    // Prefer format-ranked document ISBNs before accepting a cited checksum-valid model value.
     let isbn = observed_isbn(&identity, extension)
         .or_else(|| {
             scalar(v, "isbn").and_then(isbn).filter(|i| {
@@ -448,7 +523,9 @@ pub fn validate(
             })
         })
         .unwrap_or_else(|| "NA".into());
-    let deterministic = year != scalar(v, "year").unwrap_or("NA")
+    // Report whether validation recovered or filtered bibliographic fields.
+    let deterministic = marker_filtered
+        || year != scalar(v, "year").unwrap_or("NA")
         || isbn
             != scalar(v, "isbn")
                 .and_then(self::isbn)
@@ -470,6 +547,42 @@ pub fn validate(
 mod tests {
     use super::*;
     #[test]
+    fn fragmented_pdf_header_is_not_a_publication_title() {
+        let bad = "F D E I N T E RV I E W S . C O M R E a D I N G R O U T E S";
+        let good = "The Forward Deployed Engineer Field Guide";
+        let sources = BTreeMap::from([
+            ("TEXT_P2".into(), bad.into()),
+            (
+                "PDF_METADATA".into(),
+                format!("Title: {good}\nAuthor: FDEInterviews.com"),
+            ),
+        ]);
+        let mut response = json!({"status":"identified","title":bad,"original_title":bad,"title_language":"en","authors":["FDEInterviews.com"],"contributor_role":"author","edition":null,"volume":null,"year":null,"isbn":null,"sources":{"title":["TEXT_P2"],"authors":["PDF_METADATA"],"edition":[],"volume":[],"year":[],"isbn":[]}});
+        assert!(
+            validate(&response, &sources, &BTreeSet::new(), "pdf")
+                .unwrap_err()
+                .contains("fragmented")
+        );
+        let bad_stem = format!("{bad} - FDEInterviews.com (2026) [NA]");
+        assert!(Book::parse(&bad_stem).is_err());
+        assert!(Book::from_existing_stem(&bad_stem).is_none());
+        response["title"] = json!(good);
+        response["original_title"] = json!(good);
+        response["sources"]["title"] = json!(["PDF_METADATA"]);
+        let (book, _) = validate(&response, &sources, &BTreeSet::new(), "pdf").unwrap();
+        assert_eq!(book.title, good);
+        assert_eq!(book.authors, "FDEInterviews.com");
+        for title in [
+            "A Guide to AI and MCP",
+            "The A B C of Programming",
+            "A. B. C. of Engineering",
+            "ISO 27001 in Practice",
+            "Learn by Doing",
+        ] {
+            assert!(!fragmented_title(title), "{title}");
+        }
+    }
+    #[test]
     fn nested_bibliographic_filename_is_rejected() {
         let malformed = "[2026 - Thinking with Machines the Brave New World of AI - Vasant Dhar (2026) [9781394359059]_1 - Vasant Dhar (2026) [9781394359073]} - Vasant Dhar (2026) [9781394359073]";
         assert!(Book::parse(malformed).is_err());
@@ -490,6 +603,31 @@ mod tests {
         assert!(deterministic);
         assert_eq!(book.year, "2024");
         assert_eq!(book.isbn, "9780306406157");
+    }
+    #[test]
+    fn isolated_numeric_markers_are_not_appended() {
+        let sources = BTreeMap::from([(
+            "TEXT_P1".into(),
+            "Foundations of Cyber Deception\nJane Smith\n1\nVolume 2\nFirst Edition".into(),
+        )]);
+        let mut response = json!({"status":"identified","title":"Foundations of Cyber Deception","original_title":"Foundations of Cyber Deception","title_language":"en","authors":["Jane Smith"],"contributor_role":"author","edition":"1","volume":"1","year":null,"isbn":null,"sources":{"title":["TEXT_P1"],"authors":["TEXT_P1"],"edition":["TEXT_P1"],"volume":["TEXT_P1"],"year":[],"isbn":[]}});
+        let (book, deterministic) = validate(&response, &sources, &BTreeSet::new(), "pdf").unwrap();
+        assert!(deterministic);
+        assert_eq!(book.title, "Foundations of Cyber Deception");
+        response["volume"] = json!("Volume 2");
+        response["edition"] = json!("First Edition");
+        let (book, _) = validate(&response, &sources, &BTreeSet::new(), "pdf").unwrap();
+        assert_eq!(
+            book.title,
+            "Foundations of Cyber Deception, Volume 2, First Edition"
+        );
+        let previous =
+            Book::parse("Foundations of Cyber Deception, 1 - Jane Smith (2024) [NA]").unwrap();
+        let mut book =
+            Book::parse("Foundations of Cyber Deception - Jane Smith (NA) [NA]").unwrap();
+        assert!(book.recover_existing(&previous));
+        assert_eq!(book.title, "Foundations of Cyber Deception");
+        assert_eq!(book.year, "2024");
     }
     #[test]
     fn identifiers() {

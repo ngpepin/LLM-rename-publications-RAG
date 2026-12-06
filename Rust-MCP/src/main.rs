@@ -1,3 +1,5 @@
+//! Stdio MCP protocol handling and tool dispatch for the native ebook renamer.
+
 mod config;
 mod extraction;
 mod inference;
@@ -18,10 +20,12 @@ use std::{
     path::PathBuf,
 };
 
+// Use ANSI colours only on interactive stderr, respecting the NO_COLOR convention.
 pub(crate) fn progress_color() -> bool {
     std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal()
 }
 
+// Advertise the supported MCP operations and their argument schemas.
 fn tools() -> Value {
     json!([
         {"name":"get_config","description":"Read effective session configuration. API key is redacted.","inputSchema":{"type":"object","additionalProperties":false}},
@@ -32,6 +36,7 @@ fn tools() -> Value {
     ])
 }
 
+// Dispatch a tool call using session settings; per-call overrides remain temporary.
 fn call(
     root: &std::path::Path,
     settings: &mut config::Settings,
@@ -59,11 +64,13 @@ fn call(
         }
         "list_books" => Ok(json!({"files":workflow::inventory(&path()?)?})),
         "rename_books" => {
+            // Validate request-specific settings without changing the session configuration.
             let effective = if let Some(patch) = args.get("overrides") {
                 config::merge(settings, patch)?
             } else {
                 settings.clone()
             };
+            // Require an explicit boolean to enable filesystem mutations.
             let apply = match args.get("apply") {
                 None => false,
                 Some(v) => v.as_bool().ok_or("apply must be boolean")?,
@@ -74,7 +81,9 @@ fn call(
     }
 }
 
+// Run the synchronous newline-delimited JSON-RPC server over standard input and output.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Allow relocation of the executable and its optional configuration directory.
     let root = if let Some(path) = std::env::var_os("RENAME_MCP_HOME") {
         PathBuf::from(path)
     } else {
@@ -101,6 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
+        // Notifications have no request ID and must not produce JSON-RPC responses.
         let Some(id) = req.get("id") else {
             continue;
         };
@@ -129,6 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => Err(json!({"code":-32601,"message":"Method not found"})),
         };
+        // Preserve the request ID so the client can associate each response with its call.
         let response = match result {
             Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
             Err(e) => json!({"jsonrpc":"2.0","id":id,"error":e}),

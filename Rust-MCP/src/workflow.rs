@@ -1,3 +1,5 @@
+//! Publication inventory, collision-safe file operations and batch reporting.
+
 use crate::{config::Settings, extraction, inference, metadata::Book, online};
 use serde_json::{Value, json};
 use std::{
@@ -7,6 +9,7 @@ use std::{
     time::Instant,
 };
 
+// Recursively collect supported regular files without following symlinks or entering archives.
 fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -31,6 +34,7 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+// Validate the requested directory and return a sorted, repeatable publication inventory.
 pub fn inventory(path: &Path) -> Result<Vec<PathBuf>, String> {
     let root = path.canonicalize().map_err(|e| e.to_string())?;
     if !root.is_dir() {
@@ -48,6 +52,7 @@ pub fn inventory(path: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+// Select an unused destination by adding numeric suffixes; existing symlinks count as occupied.
 fn available(path: &Path) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let ext = path.extension().unwrap_or_default().to_string_lossy();
@@ -60,6 +65,7 @@ fn available(path: &Path) -> PathBuf {
     next
 }
 
+// Create or validate a sibling archive directory, rejecting symlink and non-directory targets.
 fn archive_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let dir = parent.join(name);
     match fs::symlink_metadata(&dir) {
@@ -75,6 +81,7 @@ fn archive_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+// Copy and sync an original without overwriting an existing archive; remove incomplete copies on failure.
 fn copy_new(source: &Path, dest: &Path) -> Result<(), String> {
     let mut input = fs::File::open(source).map_err(|e| e.to_string())?;
     let mut output = fs::OpenOptions::new()
@@ -96,6 +103,7 @@ fn copy_new(source: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Preserve the original before publishing the renamed or converted working file.
 fn apply_book(source: &Path, dest: &Path, pages: &[String]) -> Result<PathBuf, String> {
     let dir = archive_dir(source.parent().unwrap(), "Originals")?;
     let archive = available(&dir.join(source.file_name().unwrap()));
@@ -110,6 +118,7 @@ fn apply_book(source: &Path, dest: &Path, pages: &[String]) -> Result<PathBuf, S
                 .as_str(),
             "mobi" | "chm"
         ) {
+            // Stage converted content in the source directory and publish it without clobbering another file.
             let mut converted = tempfile::NamedTempFile::new_in(source.parent().unwrap())
                 .map_err(|e| e.to_string())?;
             crate::extraction::write_text_pdf(pages, converted.as_file_mut())?;
@@ -118,8 +127,10 @@ fn apply_book(source: &Path, dest: &Path, pages: &[String]) -> Result<PathBuf, S
                 .persist_noclobber(dest)
                 .map_err(|e| e.to_string())?;
         } else {
+            // Publish unchanged file content at the destination without replacing an existing file.
             fs::hard_link(source, dest).map_err(|e| e.to_string())?;
         }
+        // Remove the new destination if deleting the old working name fails.
         if let Err(e) = fs::remove_file(source) {
             let _ = fs::remove_file(dest);
             return Err(e.to_string());
@@ -128,6 +139,7 @@ fn apply_book(source: &Path, dest: &Path, pages: &[String]) -> Result<PathBuf, S
     Ok(archive)
 }
 
+// Revalidate the canonical stem and enforce a UTF-8 byte budget while retaining bibliographic suffix fields.
 fn filename(book: &Book, ext: &str) -> Result<String, String> {
     let candidate = book.candidate();
     let parsed = Book::parse(&candidate)?;
@@ -152,11 +164,13 @@ fn filename(book: &Book, ext: &str) -> Result<String, String> {
     Ok(format!("{}{suffix}", title.trim_end()))
 }
 
+// Coordinate inventory, identification, enrichment, preview or apply, and per-file reporting.
 pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result<Value, String> {
     let files = inventory(path)?;
     let total = files.len();
     let batch_start = Instant::now();
     crate::progress(format_args!("Found {total} publication(s) to process."));
+    // Create persistent metrics directories only for nonempty applied runs.
     let run_dir = if apply && !files.is_empty() {
         let configured = PathBuf::from(settings["PROJ_DIR"].as_str().unwrap());
         let logs = root.join(configured).join("logs");
@@ -172,6 +186,7 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
         None
     };
     let mut results = Vec::new();
+    // Reserve selected destinations across the batch, including read-only previews.
     let mut planned = std::collections::BTreeSet::new();
     for (index, source) in files.iter().enumerate() {
         let start = Instant::now();
@@ -186,6 +201,7 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
             source
         ));
         let ext = source.extension().unwrap().to_string_lossy().to_lowercase();
+        // Contain parser panics to a single publication so the rest of the batch can continue.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<Value, String> {
                 crate::progress(format_args!("  Extracting document evidence..."));
@@ -196,12 +212,14 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
                 if settings["ENABLE_ONLINE_METADATA"] == true {
                     crate::progress(format_args!("  Checking online bibliographic metadata..."));
                 }
+                // Compare metadata before and after enrichment to report the actual rename method.
                 let before_online = book.clone();
                 online::enrich(&mut book, settings);
                 let online = book.authors != before_online.authors
                     || book.year != before_online.year
                     || book.isbn != before_online.isbn
                     || book.title != before_online.title;
+                // Use recognizable previous metadata to protect repeat runs from information loss.
                 let recovered_existing = source
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -218,6 +236,7 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
                 } else {
                     ext
                 };
+                // Keep an already selected filename unchanged; otherwise find an unused destination.
                 let desired = source.with_file_name(filename(&book, &ext)?);
                 let mut dest = if desired == *source {
                     desired.clone()
@@ -232,6 +251,7 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
                     )));
                     i += 1;
                 }
+                // Archive and mutate only when applying a changed filename.
                 let archived = if apply && dest != *source {
                     crate::progress(format_args!(
                         "  Archiving original and applying filename..."
@@ -247,6 +267,7 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
                             .as_str(),
                         "mobi" | "chm"
                     ) {
+                        // Verify conversion feasibility during preview without publishing a destination.
                         let mut preview = tempfile::tempfile().map_err(|e| e.to_string())?;
                         extraction::write_text_pdf(&evidence.pages, &mut preview)?;
                     }
@@ -265,6 +286,7 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
                 )
             },
         ));
+        // Normalize recoverable errors and panics into per-file failure records.
         let mut row = match result {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => json!({"source":source,"outcome":"failed","error":e}),
@@ -278,6 +300,7 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
+        // Distinguish actual conversion from a proposed conversion and ordinary renaming.
         let conversion_required = matches!(source_format.as_str(), "mobi" | "chm");
         let success = row["outcome"] == "success";
         row["source_format"] = json!(source_format);
@@ -308,6 +331,7 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
                     .file_name()
                     .unwrap()
                     .to_string_lossy();
+                // Escape control characters so filenames cannot inject terminal control sequences.
                 let safe: String = name
                     .chars()
                     .flat_map(|c| {
@@ -348,6 +372,7 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
         ));
         row["model"] = settings["MODEL"].clone();
         row["mode"] = settings["LLM_RESPONSE_FORMAT"].clone();
+        // Append each completed result to the applied-run JSONL metrics log.
         if let Some(dir) = &run_dir {
             let mut log = fs::OpenOptions::new()
                 .create(true)
@@ -358,6 +383,7 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
         }
         results.push(row);
     }
+    // Aggregate final outcomes separately from metadata and conversion methods.
     let failures = results.iter().filter(|v| v["outcome"] != "success").count();
     let mut method_counts = std::collections::BTreeMap::<String, usize>::new();
     let mut conversion_counts = std::collections::BTreeMap::<String, usize>::new();

@@ -1,11 +1,17 @@
+//! Native publication extraction, bounded evidence selection and text-only PDF conversion.
+
 use crate::config::Settings;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hayro::{PixmapSettings, RenderCache, RenderSettings, hayro_syntax::Pdf};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
+// Keep prompt evidence separate from extracted pages used for conversion and visual fallback.
 pub struct Evidence {
+    // Named text sources that the model can cite in its metadata response.
     pub sources: BTreeMap<String, String>,
+    // Extracted text before prompt-budget truncation.
     pub pages: Vec<String>,
+    // Named image data URLs available for multimodal inference.
     pub images: Vec<(String, String)>,
 }
 
@@ -20,6 +26,7 @@ pub fn write_text_pdf(pages: &[String], output: &mut fs::File) -> Result<(), Str
     let mut doc = Document::with_version("1.5");
     let root = doc.new_object_id();
     let font=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica","Encoding"=>"WinAnsiEncoding"});
+    // Wrap text to fit the simple fixed-width PDF layout without dropping content.
     let mut lines = Vec::new();
     for page in pages {
         for line in page.lines() {
@@ -39,6 +46,7 @@ pub fn write_text_pdf(pages: &[String], output: &mut fs::File) -> Result<(), Str
     if !lines.iter().any(|s| !s.trim().is_empty()) {
         return Err("No convertible text".into());
     }
+    // Create one PDF page per group of lines and assemble the page tree.
     let mut kids = Vec::new();
     for chunk in lines.chunks(52) {
         let mut ops = vec![
@@ -78,6 +86,7 @@ fn err(e: impl std::fmt::Display) -> String {
 fn html(bytes: &[u8]) -> Result<String, String> {
     html2text::from_read(bytes, 100).map_err(err)
 }
+// Bound individual EPUB entry sizes to limit memory use when decompressing archives.
 fn read_zip(z: &mut zip::ZipArchive<fs::File>, name: &str) -> Result<Vec<u8>, String> {
     let f = z.by_name(name).map_err(err)?;
     if f.size() > 32 * 1024 * 1024 {
@@ -90,8 +99,10 @@ fn read_zip(z: &mut zip::ZipArchive<fs::File>, name: &str) -> Result<Vec<u8>, St
     Ok(bytes)
 }
 
+// EPUB extraction returns reading-order text, package metadata and image evidence.
 type EpubContents = (Vec<String>, String, Vec<(String, String)>);
 
+// Locate the OPF package through the EPUB container, then inspect its manifest and spine.
 fn epub(path: &Path, limit: usize) -> Result<EpubContents, String> {
     let mut z = zip::ZipArchive::new(fs::File::open(path).map_err(err)?).map_err(err)?;
     let container =
@@ -106,6 +117,7 @@ fn epub(path: &Path, limit: usize) -> Result<EpubContents, String> {
     let doc = roxmltree::Document::parse(&xml).map_err(err)?;
     let base = Path::new(package).parent().unwrap_or(Path::new(""));
     let mut native = String::new();
+    // Index manifest entries by ID while collecting native bibliographic metadata.
     let mut items = BTreeMap::new();
     for n in doc.descendants().filter(|n| n.is_element()) {
         let name = n.tag_name().name();
@@ -129,6 +141,7 @@ fn epub(path: &Path, limit: usize) -> Result<EpubContents, String> {
         }
     }
     let mut pages = Vec::new();
+    // Follow spine order rather than ZIP entry order when extracting publication text.
     for n in doc
         .descendants()
         .filter(|n| n.has_tag_name("itemref"))
@@ -142,6 +155,7 @@ fn epub(path: &Path, limit: usize) -> Result<EpubContents, String> {
         }
     }
     let mut images = Vec::new();
+    // Collect bounded JPEG and PNG resources for optional visual identification.
     for (href, kind) in items
         .values()
         .filter(|(_, kind)| matches!(*kind, "image/png" | "image/jpeg"))
@@ -159,10 +173,28 @@ fn epub(path: &Path, limit: usize) -> Result<EpubContents, String> {
 }
 
 // Isolate individual PDF text parser failures and retain usable front matter.
-fn pdf_pages(path: &Path, limit: usize) -> Result<Vec<String>, String> {
+fn pdf_pages(path: &Path, limit: usize) -> Result<(Vec<String>, String), String> {
     let mut doc = lopdf::Document::load(path).map_err(err)?;
     if doc.is_encrypted() {
         doc.decrypt("").map_err(err)?;
+    }
+    // Read the PDF Info dictionary before relying on potentially fragmented page text.
+    let mut native = String::new();
+    if let Ok(info) = doc.get_dict_in_dict(&doc.trailer, b"Info") {
+        for (key, label) in [
+            (b"Title".as_slice(), "Title"),
+            (b"Author".as_slice(), "Author"),
+        ] {
+            if let Ok(value) = info
+                .get_deref(key, &doc)
+                .and_then(lopdf::decode_text_string)
+            {
+                let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !value.is_empty() {
+                    native.push_str(&format!("{label}: {value}\n"));
+                }
+            }
+        }
     }
     let mut pages = Vec::new();
     for number in doc.get_pages().keys().copied().take(limit) {
@@ -181,6 +213,7 @@ fn pdf_pages(path: &Path, limit: usize) -> Result<Vec<String>, String> {
                 crate::progress(format_args!(
                     "  PDF text extraction failed on page {number}; continuing with other evidence."
                 ));
+                // Retain the page position so later text citations still refer to the correct page.
                 pages.push(String::new());
             }
         }
@@ -188,9 +221,10 @@ fn pdf_pages(path: &Path, limit: usize) -> Result<Vec<String>, String> {
     if pages.is_empty() {
         return Err("PDF has no readable pages".into());
     }
-    Ok(pages)
+    Ok((pages, native))
 }
 
+// Dispatch native format readers and construct a bounded, citeable evidence packet.
 pub fn extract(path: &Path, c: &Settings) -> Result<Evidence, String> {
     let ext = path
         .extension()
@@ -201,7 +235,11 @@ pub fn extract(path: &Path, c: &Settings) -> Result<Evidence, String> {
     let mut native = String::new();
     let mut images = Vec::new();
     let pages = match ext.as_str() {
-        "pdf" => pdf_pages(path, limit)?,
+        "pdf" => {
+            let (p, n) = pdf_pages(path, limit)?;
+            native = n;
+            p
+        }
         "epub" => {
             let (p, n, i) = epub(path, limit)?;
             native = n;
@@ -244,12 +282,19 @@ pub fn extract(path: &Path, c: &Settings) -> Result<Evidence, String> {
     }
     let mut sources = BTreeMap::new();
     let budget = c["LLM_CONTEXT_CHARS"].as_u64().unwrap() as usize;
+    // Reserve part of the character budget for native metadata before adding page text.
     let mut remaining = budget;
     if !native.is_empty() {
         let n: String = native.chars().take(budget / 5).collect();
         remaining = remaining.saturating_sub(n.chars().count());
-        sources.insert("EPUB_METADATA".into(), n);
+        let id = if ext == "pdf" {
+            "PDF_METADATA"
+        } else {
+            "EPUB_METADATA"
+        };
+        sources.insert(id.into(), n);
     }
+    // Track ordinary front-matter lines separately from bibliographic clue lines.
     let mut front_lines = c["LLM_HEAD_LINES"].as_u64().unwrap() as usize;
     let mut clue_lines = c["LLM_METADATA_LINES"].as_u64().unwrap() as usize;
     let mut total_lines = c["EXTRACT_SENT_TO_LLM_LENGTH"].as_u64().unwrap() as usize;
@@ -285,6 +330,7 @@ pub fn extract(path: &Path, c: &Settings) -> Result<Evidence, String> {
                 front_lines -= 1;
             }
         }
+        // Cap each page allocation so one large page cannot consume the entire evidence budget.
         let allocation = remaining.min((budget / 2).max(1));
         let text: String = selected.join("\n").chars().take(allocation).collect();
         remaining = remaining.saturating_sub(text.chars().count());
@@ -292,6 +338,7 @@ pub fn extract(path: &Path, c: &Settings) -> Result<Evidence, String> {
             sources.insert(format!("TEXT_P{}", i + 1), text);
         }
     }
+    // Include the original filename as secondary evidence, not authoritative metadata.
     sources.insert(
         "SOURCE_FILENAME".into(),
         path.file_stem()
@@ -306,6 +353,7 @@ pub fn extract(path: &Path, c: &Settings) -> Result<Evidence, String> {
     })
 }
 
+// Render a limited number of nonblank PDF pages into PNG data URLs for vision inference.
 pub fn render_pdf(path: &Path, c: &Settings) -> Result<Vec<(String, String)>, String> {
     let pdf =
         Pdf::new(fs::read(path).map_err(err)?).map_err(|e| format!("PDF rendering: {e:?}"))?;
@@ -318,6 +366,7 @@ pub fn render_pdf(path: &Path, c: &Settings) -> Result<Vec<(String, String)>, St
         .take(c["MULTIMODAL_SCAN_PAGES"].as_u64().unwrap() as usize)
         .enumerate()
     {
+        // Reject invalid or oversized render dimensions before allocating a pixmap.
         let (w, h) = page.render_dimensions();
         if !w.is_finite()
             || !h.is_finite()
@@ -340,6 +389,7 @@ pub fn render_pdf(path: &Path, c: &Settings) -> Result<Vec<(String, String)>, St
             },
         );
         let bytes = pix.data_as_u8_slice();
+        // Estimate visible content from RGB values to skip nearly blank pages.
         let nonwhite = bytes
             .as_chunks::<4>()
             .0
@@ -374,6 +424,29 @@ pub fn render_pdf(path: &Path, c: &Settings) -> Result<Vec<(String, String)>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::dictionary;
+    #[test]
+    fn embedded_pdf_title_and_author_are_citable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unknown.pdf");
+        write_text_pdf(
+            &["R E A D I N G R O U T E S".into()],
+            &mut fs::File::create(&path).unwrap(),
+        )
+        .unwrap();
+        let mut doc = lopdf::Document::load(&path).unwrap();
+        let info = doc.add_object(lopdf::dictionary! {
+            "Title" => lopdf::text_string("The Forward Deployed Engineer Field Guide"),
+            "Author" => lopdf::text_string("FDEInterviews.com"),
+        });
+        doc.trailer.set("Info", info);
+        doc.save(&path).unwrap();
+        let evidence = extract(&path, &crate::config::defaults()).unwrap();
+        assert_eq!(
+            evidence.sources["PDF_METADATA"],
+            "Title: The Forward Deployed Engineer Field Guide\nAuthor: FDEInterviews.com\n"
+        );
+    }
     #[test]
     fn native_pdf_roundtrip() {
         let mut file = tempfile::NamedTempFile::new().unwrap();

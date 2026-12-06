@@ -1,12 +1,17 @@
+//! Configuration defaults, validated overrides and credential-safe reporting.
+
 use serde_json::{Map, Value};
 use std::{fs, path::Path};
 
+// Validated configuration shared by extraction, inference and workflow modules.
 pub type Settings = Map<String, Value>;
 
+// Load portable defaults embedded at compile time; no parent configuration is required.
 pub fn defaults() -> Settings {
     serde_json::from_str(include_str!("../config.defaults.json")).expect("valid bundled defaults")
 }
 
+// Apply overrides to a copy so an invalid setting cannot partially modify the session.
 pub fn merge(base: &Settings, overrides: &Value) -> Result<Settings, String> {
     let mut next = base.clone();
     let patch = overrides.as_object().ok_or("settings must be an object")?;
@@ -31,6 +36,7 @@ pub fn merge(base: &Settings, overrides: &Value) -> Result<Settings, String> {
     Ok(next)
 }
 
+// Enforce numeric ranges, compatible limits and required settings before processing files.
 pub fn validate(c: &Settings) -> Result<(), String> {
     for (key, value) in c {
         if value.is_number()
@@ -59,6 +65,7 @@ pub fn validate(c: &Settings) -> Result<(), String> {
             }
         }
     }
+    // Individual values are valid; now enforce relationships between dependent settings.
     let n = |key: &str| c[key].as_f64().unwrap();
     if !(0.0..=2.0).contains(&n("LLM_TEMPERATURE"))
         || !(0.0..=1.0).contains(&n("MULTIMODAL_NONWHITE_FRACTION"))
@@ -97,6 +104,7 @@ pub fn validate(c: &Settings) -> Result<(), String> {
     Ok(())
 }
 
+// Layer optional local configuration over the compiled defaults.
 pub fn load(root: &Path) -> Result<Settings, String> {
     let base = defaults();
     let path = root.join("config.json");
@@ -107,6 +115,7 @@ pub fn load(root: &Path) -> Result<Settings, String> {
     }
 }
 
+// Return configuration suitable for MCP clients without exposing API credentials.
 pub fn redacted(c: &Settings) -> Value {
     let mut safe = c.clone();
     safe.insert(

@@ -22,3 +22,5 @@ See README and WALKTHROUGH for installation, privacy considerations and operatin
 - Preserve matching existing subtitles and recover missing known fields on repeat runs.
 - Do not archive unchanged files again.
 - Isolate individual PDF text extraction failures and use multimodal evidence when text is unavailable.
+- Ignore standalone numeric edition and volume values and avoid restoring trailing comma-number suffixes through existing-title recovery.
+- Extract embedded PDF title and author evidence and reject fragmented letter-spaced titles before renaming.

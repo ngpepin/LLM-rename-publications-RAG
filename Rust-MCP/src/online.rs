@@ -1,3 +1,5 @@
+//! Conservative online catalogue enrichment for missing bibliographic fields.
+
 use crate::{
     config::Settings,
     inference::agent,
@@ -9,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+// Normalize catalogue-specific responses into comparable bibliographic records.
 #[derive(Default)]
 struct Record {
     title: String,
@@ -42,6 +45,7 @@ fn strings(v: &Value) -> Vec<String> {
 fn year(v: &str) -> String {
     v.chars().take(4).collect::<String>()
 }
+// Convert valid ISBN-10 values into equivalent ISBN-13 keys for cross-provider comparison.
 fn key(s: &str) -> Option<String> {
     let s = isbn(s)?;
     if s.len() == 13 {
@@ -55,6 +59,7 @@ fn key(s: &str) -> Option<String> {
         .sum();
     Some(format!("{stem}{}", (10 - sum % 10) % 10))
 }
+// Perform a bounded best-effort JSON request; unavailable catalogues do not fail the rename.
 fn fetch(url: &str, query: &[(&str, &str)], timeout: Duration) -> Option<Value> {
     let a = agent(timeout);
     let mut req = a
@@ -75,6 +80,7 @@ fn fetch(url: &str, query: &[(&str, &str)], timeout: Duration) -> Option<Value> 
         .ok()
 }
 
+// Fill missing fields from corroborated public catalogue records without overwriting existing metadata.
 pub fn enrich(book: &mut Book, c: &Settings) {
     if !c["ENABLE_ONLINE_METADATA"].as_bool().unwrap()
         || [&book.authors, &book.year, &book.isbn]
@@ -84,6 +90,7 @@ pub fn enrich(book: &mut Book, c: &Settings) {
         return;
     }
     let timeout = Duration::from_secs(c["ONLINE_METADATA_TIMEOUT_SECONDS"].as_u64().unwrap());
+    // Prefer an exact ISBN query when possible; otherwise search by title and known author.
     let known = key(&book.isbn);
     let q = if known.is_some() {
         format!("isbn:{}", book.isbn)
@@ -98,6 +105,7 @@ pub fn enrich(book: &mut Book, c: &Settings) {
             }
         )
     };
+    // Collect normalized records from Open Library, Google Books and Crossref.
     let mut records = Vec::new();
     if let Some(v) = fetch(
         "https://openlibrary.org/search.json",
@@ -124,6 +132,7 @@ pub fn enrich(book: &mut Book, c: &Settings) {
             ));
         }
     }
+    // Use Google Books field-specific query syntax when no ISBN is available.
     let google_q = if known.is_some() {
         q.clone()
     } else {
@@ -168,6 +177,7 @@ pub fn enrich(book: &mut Book, c: &Settings) {
             ));
         }
     }
+    // Search Crossref for book records using bibliographic text.
     let cross_query = format!(
         "{} {}",
         book.title,
@@ -215,7 +225,9 @@ pub fn enrich(book: &mut Book, c: &Settings) {
             ));
         }
     }
+    // Group proposed field values by normalized value and distinct supporting provider.
     let mut proposals: BTreeMap<String, (String, BTreeSet<&str>)> = BTreeMap::new();
+    // Reject title, contributor, year or known-ISBN conflicts before considering missing fields.
     for (provider, r) in &records {
         if folded(&r.title) != folded(&book.title)
             || (book.authors != "NA" && folded(&r.authors) != folded(&book.authors))
@@ -241,6 +253,7 @@ pub fn enrich(book: &mut Book, c: &Settings) {
         {
             options.push(("year", r.year.clone()));
         }
+        // Require a matching author and year for new ISBNs; omit work-level Open Library identifiers.
         if book.isbn == "NA"
             && book.authors != "NA"
             && book.year != "NA"
@@ -261,6 +274,7 @@ pub fn enrich(book: &mut Book, c: &Settings) {
                 .insert(provider);
         }
     }
+    // Accept only a unique proposal backed by the known ISBN or at least two providers.
     for field in ["authors", "year", "isbn"] {
         let matches: Vec<_> = proposals
             .iter()

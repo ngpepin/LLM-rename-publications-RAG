@@ -1,3 +1,5 @@
+//! OpenAI-compatible model requests, response validation and retry orchestration.
+
 use crate::{
     config::Settings,
     extraction::{self, Evidence},
@@ -17,6 +19,7 @@ fn enabled(c: &Settings, k: &str) -> bool {
     c[k].as_bool().unwrap()
 }
 
+// Create an HTTP client with a bounded timeout and explicit status handling.
 pub fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -26,7 +29,9 @@ pub fn agent(timeout: Duration) -> ureq::Agent {
     )
 }
 
+// Build an OpenAI-compatible request with source IDs, output constraints and model settings.
 fn payload(c: &Settings, e: &Evidence, images: &[(String, String)], tokens: u64) -> Value {
+    // Only advertise evidence identifiers actually available to this attempt.
     let ids: Vec<String> = e
         .sources
         .keys()
@@ -41,12 +46,14 @@ fn payload(c: &Settings, e: &Evidence, images: &[(String, String)], tokens: u64)
     for (id, text) in &e.sources {
         prompt.push_str(&format!("\n[{id}]\n{text}\n"));
     }
-    prompt.push_str("Preserve the complete publication title, including its subtitle, explicit edition and volume. Do not summarize or abbreviate titles. A recognizable existing bibliographic filename is secondary evidence for missing fields; prefer explicit contradictory document evidence. Never treat the complete filename as the title. Do not infer an edition or volume from an isolated numeral or the word Series.\n");
+    prompt.push_str("Preserve the complete publication title, including its subtitle, explicit edition and volume. Do not summarize or abbreviate titles. A recognizable existing bibliographic filename is secondary evidence for missing fields; prefer explicit contradictory document evidence. Never treat the complete filename as the title. Do not infer an edition or volume from an isolated numeral or the word Series. Edition and volume fields must include an explicit bibliographic label, such as First Edition or Volume 1; otherwise return null. Do not append page numbers, chapter numbers, or unlabelled edition or volume numbers to titles.\n");
+    prompt.push_str("PDF_METADATA contains embedded document title and author when available. Use it as bibliographic evidence, checking against the cover and title page where possible. Do not mistake running headers, reading routes, contents headings, website banners or letter-spaced PDF extraction artifacts for the publication title. Return ordinary readable word spacing; never copy separated individual letters.\n");
     if mode == "text" {
         prompt.push_str("Return exactly Title - Author(s) (YYYY|NA) [ISBN|NA].");
     } else {
         prompt.push_str(&format!("Return JSON matching this schema. Cite one or two decisive source IDs per known field. Use null for absent scalars and [] for absent authors.\n{schema}"));
     }
+    // Use plain text for text-only requests and typed content parts for vision requests.
     let content = if images.is_empty() {
         json!(prompt)
     } else {
@@ -72,6 +79,7 @@ fn payload(c: &Settings, e: &Evidence, images: &[(String, String)], tokens: u64)
     out
 }
 
+// Identify a publication with bounded retries; return metadata, attempt count, image count and recovery flag.
 pub fn identify(
     path: &Path,
     c: &Settings,
@@ -79,6 +87,7 @@ pub fn identify(
 ) -> Result<(Book, u64, usize, bool), String> {
     let start = Instant::now();
     let deadline = Duration::from_secs(number(c, "API_FILE_DEADLINE_SECONDS"));
+    // Track response validation failures separately from transient transport failures.
     let mut invalid = 0;
     let mut transport = 0;
     let mut tokens = number(c, "LLM_MAX_TOKENS");
@@ -88,6 +97,7 @@ pub fn identify(
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
+    // Skip the text-only attempt if no usable document text or native metadata exists.
     if enabled(c, "ENABLE_MULTIMODAL")
         && !e
             .sources
@@ -104,6 +114,7 @@ pub fn identify(
         if remaining.is_zero() {
             return Err("File API deadline exceeded".into());
         }
+        // Render PDF images lazily, at most once per publication.
         if use_images && !rendered && extension == "pdf" {
             e.images = extraction::render_pdf(path, c).unwrap_or_default();
             rendered = true;
@@ -114,6 +125,7 @@ pub fn identify(
             &[]
         };
         let mut request = payload(c, e, images, tokens);
+        // Give the model the previous validation error when requesting a corrected response.
         if invalid > 0 {
             request["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":format!("The previous response failed validation: {last}. Correct the metadata using the supplied document evidence. Return only the requested response format.")}));
         }
@@ -122,6 +134,7 @@ pub fn identify(
             number(c, "MAX_API_ATTEMPTS"),
             images.len()
         ));
+        // Never allow an individual HTTP request to exceed the remaining file-level deadline.
         let client = agent(remaining.min(Duration::from_secs(number(c, "API_TIMEOUT_SECONDS"))));
         let mut req = client.post(c["API_ENDPOINT"].as_str().unwrap());
         let key = c["API_KEY"].as_str().unwrap();
@@ -138,6 +151,7 @@ pub fn identify(
                     .read_json::<Value>()
                     .map_err(|_| "Invalid API JSON".to_owned());
                 let candidate = parsed.and_then(|v| {
+ // Report server-measured tokens; expected context is advisory, not an allocation request.
  if let Some(prompt) = v["usage"]["prompt_tokens"].as_u64() {
  let completion = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
  let expected = number(c, "LLM_EXPECTED_CONTEXT_TOKENS");
@@ -146,6 +160,7 @@ pub fn identify(
  crate::progress(format_args!(" Warning: input plus requested output budget exceeds expected context."));
  }
  }
+                    // Increase the output allowance after truncation, bounded by the configured maximum.
                     if v["choices"][0]["finish_reason"] == "length" {
                         tokens = (tokens.saturating_mul(2)).min(number(c, "LLM_MAX_OUTPUT_TOKENS"));
                         return Err("Model output truncated".into());
@@ -153,6 +168,7 @@ pub fn identify(
                     let content = v["choices"][0]["message"]["content"]
                         .as_str()
                         .ok_or("Missing model response content")?;
+                    // Support legacy filename responses with a simpler text-evidence check.
                     if c["LLM_RESPONSE_FORMAT"] == "text" {
                         let b = Book::parse(content)?;
                         let evidence = e.sources.values().cloned().collect::<Vec<_>>().join("\n");
@@ -163,6 +179,7 @@ pub fn identify(
                     }
                     let data: Value =
                         serde_json::from_str(content).map_err(|_| "Invalid metadata JSON")?;
+                    // Validate against the images sent on this attempt, not every extracted image.
                     let visual: BTreeSet<_> = images.iter().map(|(id, _)| id.clone()).collect();
                     metadata::validate(&data, &e.sources, &visual, &extension)
                 });
@@ -171,6 +188,7 @@ pub fn identify(
                         return Ok((book, attempt, images.len(), deterministic));
                     }
                     Err(error) => {
+                        // Escalate invalid responses to multimodal evidence when enabled.
                         last = error;
                         invalid += 1;
                         if enabled(c, "ENABLE_MULTIMODAL") {
@@ -188,6 +206,7 @@ pub fn identify(
             Ok(r) => {
                 let status = r.status().as_u16();
                 last = format!("API HTTP {status}");
+                // Retry timeouts, rate limits and server errors; stop on other client errors.
                 if status != 408 && status != 429 && status < 500 {
                     return Err(last);
                 }
@@ -201,6 +220,7 @@ pub fn identify(
         if transport >= number(c, "MAX_API_TRANSPORT_RETRIES") {
             break;
         }
+        // Apply capped exponential transport backoff without exceeding the file deadline.
         let delay = (c["API_RETRY_DELAY_SECONDS"].as_f64().unwrap()
             * 2f64.powi(transport.saturating_sub(1).min(10) as i32))
         .min(c["API_RETRY_MAX_DELAY_SECONDS"].as_f64().unwrap());
