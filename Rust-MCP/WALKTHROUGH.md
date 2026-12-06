@@ -115,3 +115,13 @@ On repeat runs, matching existing bibliographic filenames serve as secondary evi
 Standalone numeric edition or volume values are ignored. Previously generated trailing comma-number suffixes are not restored through subtitle recovery. Explicit bibliographic labels such as Volume 1 and First Edition remain supported.
 
 PDF identification also considers embedded title and author metadata. Fragmented letter-spaced titles are rejected and retried rather than used as filenames. Exhausted retries leave the source in place.
+
+Embedded template titles and associated suspect author metadata are excluded from PDF evidence. Production identifiers, distribution-site tags and redundant contributor credits are not valid title components. Final validation prevents online enrichment or existing filename recovery from reintroducing invalid metadata. Use preview to inspect previously malformed filenames before applying corrections.
+
+Incomplete embedded titles do not invalidate a complete title and subtitle corroborated by another supplied document source. Incorrect title citations can be recovered deterministically without another model request. When validation still fails, terminal diagnostics identify the rejected title, its citations, the reason for rejection and whether the invalid-response retry limit was reached. Contributor spacing is also repaired when intact spelling is supported by independent document evidence.
+
+PDF page-discovery failures no longer prevent independent Hayro rendering. When document text and native metadata are unavailable, the first inference attempt uses rendered images if multimodal processing is enabled. Diagnostics distinguish parser failures, rendering failures and unavailable evidence. The original PDF is never rewritten by this fallback.
+
+Contributor spacing can now be corroborated by a secondary PDF content-stream decoder even when every occurrence in the layout-aware text contains the same artificial split. This correction is performed before evidence selection, so both the model and final metadata recovery receive the corrected spelling.
+
+For incomplete publication metadata, inspect the copyright-page visual verification diagnostics. Later front-matter images can be examined while retaining the cover and respecting the configured image count per request. A failed supplementary verification retains previously validated metadata. Existing filename text is no longer presented to the model or permitted as a citation. Format labels are not bibliographic editions, and dated cover or front-matter headings can establish publication years when explicit copyright dates are unavailable.

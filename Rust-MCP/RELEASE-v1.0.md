@@ -24,3 +24,13 @@ See README and WALKTHROUGH for installation, privacy considerations and operatin
 - Isolate individual PDF text extraction failures and use multimodal evidence when text is unavailable.
 - Ignore standalone numeric edition and volume values and avoid restoring trailing comma-number suffixes through existing-title recovery.
 - Extract embedded PDF title and author evidence and reject fragmented letter-spaced titles before renaming.
+- Reject template titles and publisher-only contributor credits; corroborate production-code removal against document text.
+- Sanitize distribution tags and redundant author credits before metadata recovery, and revalidate final metadata before mutation.
+- Correct ISBN ranking when print and electronic identifiers share a copyright-page line.
+- Repair corroborated contributor-name spacing artifacts during validation and after metadata recovery, preserving legitimate initials and name particles.
+- Recover complete title and subtitle evidence from independently supplied document sources when model citations are incomplete or incorrect, without accepting filename-only matches.
+- Preserve corrective validation feedback across transport retries and report rejected titles, cited source identifiers and invalid-response retry exhaustion through terminal diagnostics.
+- Recover from PDF page-discovery and text-parser failures through independent Hayro rendering, report unavailable evidence explicitly and retain original files.
+- Cross-check suspicious PDF name spacing against native content-stream decoding when layout extraction consistently inserts artificial spaces; repair corroborated credits before inference and final validation.
+- Exclude existing filenames from inference prompts and citation schemas, rotate later PDF page images on retries and attempt visual recovery of missing copyright metadata.
+- Remove format-only title suffixes, recognize dated front matter, and recover publication years and format-ranked ISBNs from full bounded document text.

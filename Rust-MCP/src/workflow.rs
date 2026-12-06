@@ -231,6 +231,19 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
                         " Recovered existing bibliographic metadata to prevent regression."
                     ));
                 }
+                let document_text = evidence.pages.join("\n");
+                // Recover bibliographic values from the full bounded extraction,
+                // not just the character-limited evidence sent to the model.
+                if let Some(year) = crate::metadata::observed_year(&document_text) {
+                    deterministic |= book.year != year;
+                    book.year = year;
+                }
+                if let Some(isbn) = crate::metadata::observed_isbn(&document_text, &ext) {
+                    deterministic |= book.isbn != isbn;
+                    book.isbn = isbn;
+                }
+                deterministic |= book.repair_author_spacing(&document_text);
+                book.validate_final(&document_text)?;
                 let ext = if matches!(ext.as_str(), "mobi" | "chm") {
                     "pdf".to_owned()
                 } else {

@@ -208,7 +208,28 @@ fn pdf_pages(path: &Path, limit: usize) -> Result<(Vec<String>, String), String>
             .map(|_| text)
         }));
         match result {
-            Ok(Ok(text)) => pages.push(text),
+            Ok(Ok(text)) => {
+                // The layout-aware extractor can insert spaces inside a glyph run.
+                // Cross-check suspicious name-like lines using the independent
+                // content-stream decoder, without replacing the primary page text.
+                let mut text = repair_pdf_name_lines(&doc, number, &text);
+                // A copyright page with no readable year or ISBN can indicate
+                // a broken font mapping rather than missing publication data.
+                if number <= 8
+                    && text.to_lowercase().contains("copyright")
+                    && crate::metadata::observed_year(&text).is_none()
+                    && let Ok(Ok(decoded)) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            doc.extract_text(&[number])
+                        }))
+                    && (crate::metadata::observed_year(&decoded).is_some()
+                        || crate::metadata::observed_isbn(&decoded, "pdf").is_some())
+                {
+                    text.push('\n');
+                    text.push_str(&decoded);
+                }
+                pages.push(text);
+            }
             _ => {
                 crate::progress(format_args!(
                     "  PDF text extraction failed on page {number}; continuing with other evidence."
@@ -218,10 +239,50 @@ fn pdf_pages(path: &Path, limit: usize) -> Result<(Vec<String>, String), String>
             }
         }
     }
-    if pages.is_empty() {
-        return Err("PDF has no readable pages".into());
-    }
+    // An empty lopdf page tree is not proof that the PDF is unreadable.
+    // Leave independent parser/render fallback to the evidence dispatcher.
     Ok((pages, native))
+}
+
+// Restrict secondary decoding to short name-like lines containing an isolated
+// capital followed by a lowercase fragment. Preserve original text unless the
+// entire repaired credit occurs in independently decoded page text.
+fn repair_pdf_name_lines(doc: &lopdf::Document, number: u32, text: &str) -> String {
+    let suspicious = regex::Regex::new(r"\b\p{Lu}[ \t]+\p{Ll}{2,}\b").unwrap();
+    let name_line = regex::Regex::new(r"^[\p{L}\p{M} .’'\-\t]{3,100}$").unwrap();
+    let eligible = |line: &str| {
+        let line = line.trim();
+        name_line.is_match(line)
+            && line.split_whitespace().count() <= 7
+            && suspicious.is_match(line)
+    };
+    if !text.lines().any(eligible) {
+        return text.to_owned();
+    }
+    let secondary =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.extract_text(&[number])));
+    let Ok(Ok(secondary)) = secondary else {
+        return text.to_owned();
+    };
+    let mut result = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        if eligible(body) {
+            let repaired = crate::metadata::repair_contributor_spacing(body, &secondary);
+            if repaired != body {
+                crate::progress(format_args!(
+                    " Corrected corroborated PDF name spacing on page {number}."
+                ));
+            }
+            result.push_str(&repaired);
+        } else {
+            result.push_str(body);
+        }
+        if line.ends_with('\n') {
+            result.push('\n');
+        }
+    }
+    result
 }
 
 // Dispatch native format readers and construct a bounded, citeable evidence packet.
@@ -236,9 +297,53 @@ pub fn extract(path: &Path, c: &Settings) -> Result<Evidence, String> {
     let mut images = Vec::new();
     let pages = match ext.as_str() {
         "pdf" => {
-            let (p, n) = pdf_pages(path, limit)?;
+            let (p, n, failure) = match pdf_pages(path, limit) {
+                Ok((pages, native)) if !pages.is_empty() => (pages, native, None),
+                Ok((pages, native)) => (
+                    pages,
+                    native,
+                    Some("PDF text parser discovered no pages".to_owned()),
+                ),
+                Err(error) => (
+                    Vec::new(),
+                    String::new(),
+                    Some(format!("PDF text parser failed: {error}")),
+                ),
+            };
             native = n;
-            p
+            if let Some(reason) = failure {
+                crate::progress(format_args!(" {reason}; checking independent PDF parser."));
+                let pdf = Pdf::new(fs::read(path).map_err(err)?).map_err(|error| {
+                    format!("{reason}; independent PDF parser failed: {error:?}")
+                })?;
+                let count = pdf.pages().iter().take(limit).count();
+                if count == 0 {
+                    return Err(format!(
+                        "{reason}; independent PDF parser also discovered no pages"
+                    ));
+                }
+                crate::progress(format_args!(
+                    " Independent PDF parser discovered {count} bounded front-matter pages."
+                ));
+                // The independent parser can also recover the document Info dictionary.
+                for (label, value) in [
+                    ("Title", &pdf.metadata().title),
+                    ("Author", &pdf.metadata().author),
+                ] {
+                    if let Some(bytes) = value {
+                        let object = lopdf::Object::string_literal(bytes.to_vec());
+                        if let Ok(value) = lopdf::decode_text_string(&object) {
+                            let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if !value.is_empty() {
+                                native.push_str(&format!("{label}: {value}\n"));
+                            }
+                        }
+                    }
+                }
+                vec![String::new(); count]
+            } else {
+                p
+            }
         }
         "epub" => {
             let (p, n, i) = epub(path, limit)?;
@@ -279,6 +384,27 @@ pub fn extract(path: &Path, c: &Settings) -> Result<Evidence, String> {
     };
     if !c["ENABLE_MULTIMODAL"].as_bool().unwrap() {
         images.clear();
+    }
+    // Native PDF metadata can contain publishing templates rather than book identity.
+    if ext == "pdf" {
+        let placeholder = native.lines().any(|line| {
+            line.strip_prefix("Title: ")
+                .is_some_and(crate::metadata::placeholder_title)
+        });
+        let page_text = pages.join("\n");
+        native = native
+            .lines()
+            .filter(|line| {
+                if let Some(title) = line.strip_prefix("Title: ") {
+                    return !crate::metadata::placeholder_title(title);
+                }
+                if let Some(author) = line.strip_prefix("Author: ") {
+                    return !placeholder && !crate::metadata::publisher_only(author, &page_text);
+                }
+                true
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
     }
     let mut sources = BTreeMap::new();
     let budget = c["LLM_CONTEXT_CHARS"].as_u64().unwrap() as usize;
@@ -338,14 +464,19 @@ pub fn extract(path: &Path, c: &Settings) -> Result<Evidence, String> {
             sources.insert(format!("TEXT_P{}", i + 1), text);
         }
     }
-    // Include the original filename as secondary evidence, not authoritative metadata.
-    sources.insert(
-        "SOURCE_FILENAME".into(),
-        path.file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-    );
+    // Sanitize recognizable previous filenames before offering secondary evidence.
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let filename = if let Some(book) = crate::metadata::Book::from_existing_stem(&stem) {
+        book.candidate()
+    } else if crate::metadata::placeholder_title(&stem)
+        || stem.to_lowercase().starts_with("book title -")
+        || stem.to_lowercase().starts_with("book title,")
+    {
+        String::new()
+    } else {
+        crate::metadata::clean_title_artifacts(&stem, "NA")
+    };
+    sources.insert("SOURCE_FILENAME".into(), filename);
     Ok(Evidence {
         sources,
         pages,
@@ -414,7 +545,13 @@ pub fn render_pdf(path: &Path, c: &Settings) -> Result<Vec<(String, String)>, St
             format!("IMAGE_P{}", i + 1),
             format!("data:image/png;base64,{}", STANDARD.encode(png)),
         ));
-        if result.len() >= c["MULTIMODAL_MAX_IMAGES"].as_u64().unwrap() as usize {
+        if result.len()
+            >= (c["MULTIMODAL_MAX_IMAGES"].as_u64().unwrap()
+                + c["MAX_INVALID_RESPONSE_RETRIES"]
+                    .as_u64()
+                    .unwrap()
+                    .saturating_sub(1)) as usize
+        {
             break;
         }
     }
@@ -425,6 +562,161 @@ pub fn render_pdf(path: &Path, c: &Settings) -> Result<Vec<(String, String)>, St
 mod tests {
     use super::*;
     use lopdf::dictionary;
+    #[test]
+    #[ignore = "Optional local reproduction against explicitly selected publications"]
+    fn probe_publication_dates() {
+        let path = std::env::var_os("RENAME_PDF_PROBE").unwrap();
+        let evidence = extract(Path::new(&path), &crate::config::defaults()).unwrap();
+        let all = evidence.pages.join("\n");
+        for (i, page) in evidence.pages.iter().take(5).enumerate() {
+            for line in page.lines().filter(|line| {
+                line.contains("2026")
+                    || line.to_lowercase().contains("isbn")
+                    || line.to_lowercase().contains("copyright")
+            }) {
+                eprintln!("Page {}: {line:?}", i + 1);
+            }
+        }
+        eprintln!(
+            "Full bounded evidence: year={:?}, isbn={:?}",
+            crate::metadata::observed_year(&all),
+            crate::metadata::observed_isbn(&all, "pdf")
+        );
+        assert_eq!(
+            crate::metadata::observed_year(&all).as_deref(),
+            Some("2026")
+        );
+    }
+    #[test]
+    fn pdf_name_spacing_uses_content_stream_corroboration() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write_text_pdf(
+            &["Mei Wong\nJ. R. Smith\nLudwig van Beethoven\nA de Silva\nCopyright 2026".into()],
+            file.as_file_mut(),
+        )
+        .unwrap();
+        let mut doc = lopdf::Document::load(file.path()).unwrap();
+        let page = doc.get_pages()[&1];
+        // Separate text objects emulate the original PDF's credit lines.
+        // The generic text-PDF writer uses T*, which lopdf's decoder does
+        // not interpret as a newline, so it is unsuitable without this fixture adjustment.
+        let stream = doc.add_object(lopdf::Stream::new(dictionary! {}, b"BT /F1 10 Tf 40 800 Td (Mei Wong) Tj ET\nBT /F1 10 Tf 40 780 Td (--Mei Wong) Tj ET\nBT /F1 10 Tf 40 760 Td (J. R. Smith) Tj ET\nBT /F1 10 Tf 40 740 Td (Ludwig van Beethoven) Tj ET\nBT /F1 10 Tf 40 720 Td (A de Silva) Tj ET".to_vec()));
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Contents", stream);
+        let decoded = doc.extract_text(&[1]).unwrap();
+        assert!(
+            decoded.lines().any(|line| line == "Mei Wong"),
+            "{decoded:?}"
+        );
+        let layout = "Mei W ong\n--Mei W ong\nJ. R. Smith\nLudwig van Beethoven\nA de Silva\nJane S mith\nCopyright 2026\n";
+        let expected = "Mei Wong\n--Mei Wong\nJ. R. Smith\nLudwig van Beethoven\nA de Silva\nJane S mith\nCopyright 2026\n";
+        assert_eq!(repair_pdf_name_lines(&doc, 1, layout), expected);
+        assert_eq!(repair_pdf_name_lines(&doc, 1, expected), expected);
+        assert_eq!(repair_pdf_name_lines(&doc, 999, layout), layout);
+    }
+    #[test]
+    #[ignore = "Optional local reproduction against an explicitly selected PDF"]
+    fn probe_author_spacing() {
+        let path = std::env::var_os("RENAME_PDF_PROBE").expect("RENAME_PDF_PROBE must be set");
+        let doc = lopdf::Document::load(Path::new(&path)).unwrap();
+        for page in [1, 5] {
+            match doc.extract_text(&[page]) {
+                Ok(text) => {
+                    for line in text
+                        .lines()
+                        .filter(|line| line.to_lowercase().contains("mei"))
+                    {
+                        eprintln!("Independent text decoder page {page}: {line:?}");
+                    }
+                }
+                Err(error) => eprintln!("Independent text decoder page {page}: {error}"),
+            }
+        }
+        let evidence = extract(Path::new(&path), &crate::config::defaults()).unwrap();
+        for (i, page) in evidence.pages.iter().enumerate() {
+            for line in page
+                .lines()
+                .filter(|line| line.to_lowercase().contains("mei"))
+            {
+                eprintln!("Raw page {}: {:?}", i + 1, line);
+            }
+        }
+        for (id, text) in &evidence.sources {
+            for line in text
+                .lines()
+                .filter(|line| line.to_lowercase().contains("mei"))
+            {
+                eprintln!("Evidence {id}: {line:?}");
+            }
+        }
+        let mut book = crate::metadata::Book::parse(
+            "Neural Networks with Python Second Edition - Mei W ong (2026) [NA]",
+        )
+        .unwrap();
+        let changed = book.repair_author_spacing(&evidence.pages.join("\n"));
+        eprintln!("Repair changed={changed}, authors={:?}", book.authors);
+        assert!(changed);
+        assert_eq!(book.authors, "Mei Wong");
+    }
+    #[test]
+    fn independent_renderer_handles_textless_pdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image-only.pdf");
+        write_text_pdf(
+            &["Temporary fixture text".into()],
+            &mut fs::File::create(&path).unwrap(),
+        )
+        .unwrap();
+        let mut doc = lopdf::Document::load(&path).unwrap();
+        let page = *doc.get_pages().values().next().unwrap();
+        let stream = doc.add_object(lopdf::Stream::new(
+            dictionary! {},
+            b"0 0 0 rg 40 500 300 120 re f".to_vec(),
+        ));
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Contents", stream);
+        doc.save(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        let settings = crate::config::defaults();
+        let evidence = extract(&path, &settings).unwrap();
+        assert!(evidence.pages.iter().all(|page| page.trim().is_empty()));
+        let images = render_pdf(&path, &settings).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].0, "IMAGE_P1");
+        assert!(images[0].1.starts_with("data:image/png;base64,"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    #[ignore = "Optional local reproduction against an explicitly selected PDF"]
+    fn probe_independent_pdf_parser() {
+        let path = std::env::var_os("RENAME_PDF_PROBE").expect("RENAME_PDF_PROBE must be set");
+        let path = Path::new(&path);
+        let original = fs::read(path).unwrap();
+        let doc = lopdf::Document::load(path).unwrap();
+        eprintln!(
+            "lopdf: objects={}, pages={}, catalog={:?}, root={:?}",
+            doc.objects.len(),
+            doc.get_pages().len(),
+            doc.catalog().map(|c| c.get(b"Pages")),
+            doc.trailer.get(b"Root")
+        );
+        let pdf = Pdf::new(original.clone()).unwrap();
+        eprintln!("Hayro: pages={}", pdf.pages().iter().count());
+        let settings = crate::config::defaults();
+        let evidence = extract(path, &settings).unwrap();
+        let images = render_pdf(path, &settings).unwrap();
+        eprintln!(
+            "Evidence: pages={}, text sources={:?}, rendered images={:?}",
+            evidence.pages.len(),
+            evidence.sources.keys().collect::<Vec<_>>(),
+            images.iter().map(|(id, _)| id).collect::<Vec<_>>()
+        );
+        assert!(!images.is_empty());
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
     #[test]
     fn embedded_pdf_title_and_author_are_citable() {
         let dir = tempfile::tempdir().unwrap();
