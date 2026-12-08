@@ -209,16 +209,6 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
                 crate::progress(format_args!("  Identifying publication with the LLM..."));
                 let (mut book, attempts, images, mut deterministic) =
                     inference::identify(source, settings, &mut evidence)?;
-                if settings["ENABLE_ONLINE_METADATA"] == true {
-                    crate::progress(format_args!("  Checking online bibliographic metadata..."));
-                }
-                // Compare metadata before and after enrichment to report the actual rename method.
-                let before_online = book.clone();
-                online::enrich(&mut book, settings);
-                let online = book.authors != before_online.authors
-                    || book.year != before_online.year
-                    || book.isbn != before_online.isbn
-                    || book.title != before_online.title;
                 // Use recognizable previous metadata to protect repeat runs from information loss.
                 let recovered_existing = source
                     .file_stem()
@@ -244,6 +234,24 @@ pub fn run(root: &Path, path: &Path, settings: &Settings, apply: bool) -> Result
                 }
                 deterministic |= book.repair_author_spacing(&document_text);
                 book.validate_final(&document_text)?;
+                // Search only after local recovery, using the strongest available edition identifiers.
+                let before_online = book.clone();
+                let mut enriched = book.clone();
+                online::enrich(&mut enriched, settings);
+                // Invalid external metadata must never prevent a locally valid rename.
+                if enriched.validate_final(&document_text).is_ok()
+                    && filename(&enriched, &ext).is_ok()
+                {
+                    book = enriched;
+                } else {
+                    crate::progress(format_args!(
+                        "  Rejected invalid online metadata; retaining local evidence."
+                    ));
+                }
+                let online = book.authors != before_online.authors
+                    || book.year != before_online.year
+                    || book.isbn != before_online.isbn
+                    || book.title != before_online.title;
                 let ext = if matches!(ext.as_str(), "mobi" | "chm") {
                     "pdf".to_owned()
                 } else {

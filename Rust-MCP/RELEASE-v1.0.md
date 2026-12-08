@@ -34,3 +34,4 @@ See README and WALKTHROUGH for installation, privacy considerations and operatin
 - Cross-check suspicious PDF name spacing against native content-stream decoding when layout extraction consistently inserts artificial spaces; repair corroborated credits before inference and final validation.
 - Exclude existing filenames from inference prompts and citation schemas, rotate later PDF page images on retries and attempt visual recovery of missing copyright metadata.
 - Remove format-only title suffixes, recognize dated front matter, and recover publication years and format-ranked ISBNs from full bounded document text.
+- Search public catalogs after local metadata recovery; use edition-specific Open Library ISBN records, require independent corroboration without a known ISBN, and reject conflicting or invalid enrichment without losing locally validated metadata.

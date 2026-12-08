@@ -90,6 +90,8 @@ Then ask: “Preview bibliographic renaming of that directory using the rename-e
 
 Preview reads the original files without modifying them. Review each returned candidate and outcome. Conversion is tested in temporary storage. Apply repeats inference and collision allocation; optional online lookup contacts public catalogs.
 
+To include automatic online metadata completion, omit the `ENABLE_ONLINE_METADATA` override or explicitly set it to `true`. Missing fields are searched after local recovery using Open Library, Google Books and Crossref. Check `online_metadata_changed` and `rename_method` in the result. Conflicting or unavailable catalog information does not prevent a locally valid rename.
+
 ## 7. Apply only after review
 
 After reviewing the preview, explicitly tell Hermes to apply the rename to the intended directory. For example: “Apply the rename to `/absolute/path/to/test-books` using the same settings. Report failures and the log location.”

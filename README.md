@@ -329,6 +329,8 @@ The default invocation applies changes; `--preview` leaves source files untouche
 
 During processing, the MCP launcher displays live progress on stderr: publication counts, current file, extraction and inference stages, API attempts, online metadata lookup, rename outcomes, percentage completed and elapsed time. The final JSON result remains on stdout for automation or redirection.
 
+The native Rust MCP workflow automatically searches Open Library, Google Books and Crossref for remaining metadata gaps after local evidence recovery. Online lookup is enabled by default, uses the independent MCP configuration, and preserves existing validated fields. Exact ISBN matches or independent catalog agreement are required; unresolved gaps remain `NA`. Set `ENABLE_ONLINE_METADATA` to `false` in MCP settings to disable external catalog requests.
+
 Completion messages identify whether metadata came from the LLM alone, online lookup, deterministic recovery or a combination. Changed filenames appear in bold green on supported terminals. The JSON summary includes per-file outcomes, rename and conversion methods, and aggregate method counts. Unlike the primary Bash workflow, MCP failures retain source files in place; MOBI/CHM conversion currently produces text-only PDFs and rejects unsupported non-ASCII text.
 
 ## Usage

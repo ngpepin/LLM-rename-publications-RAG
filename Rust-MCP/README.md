@@ -45,6 +45,12 @@ The server is local, serial and synchronous. Large batches can exceed client tim
 
 Run as an ordinary trusted local user. The server has access to directories writable by that account; it is not a filesystem sandbox or a remotely authenticated service. Do not expose it to untrusted clients. Explicit apply authorization is the client's responsibility. Publication excerpts/images go to the configured model endpoint; online catalog providers receive bibliographic search hints. Disable `ENABLE_ONLINE_METADATA` for offline processing. Logs may contain private metadata. Do not run concurrent renamers against the same directory.
 
+## Online bibliographic lookup
+
+Enabled by default (`ENABLE_ONLINE_METADATA=true`), the native Rust engine searches Open Library, Google Books and Crossref when locally validated metadata still contains missing contributor, publication year or ISBN fields. It first recovers available document and matching existing filename evidence, then searches by ISBN when available or by title and known contributors. Each provider has a configurable `ONLINE_METADATA_TIMEOUT_SECONDS` timeout (default: 8 seconds).
+
+Known ISBNs must match checksum-valid catalog identifiers, including equivalent ISBN-10/ISBN-13 forms. Without an ISBN, missing values require agreement from two independent catalogs. Distinctive titles alone can recover contributors, but cannot establish an edition-specific year or ISBN. Open Library work-level records are not used as edition evidence. Existing populated fields are preserved; ambiguous, conflicting or unavailable results leave missing fields as `NA`. Invalid enrichment is discarded rather than failing an otherwise valid rename. Both preview and apply report successful enrichment through `online_metadata_changed` and `rename_method`.
+
 ## Development
 
 ```bash
